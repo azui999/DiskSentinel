@@ -11,21 +11,30 @@ from __future__ import annotations
 import sys
 import traceback
 from datetime import datetime
+from pathlib import Path
 
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication
 
-from app.paths import data_dir
 from app.ui import theme
 from app.ui.main_window import MainWindow
 
 
+def _error_log_path() -> Path:
+    """只用标准库定位日志，保证 PySide6 / app 导入失败时也能落盘。"""
+    return Path(__file__).resolve().parent / "data" / "logs" / "error.log"
+
+
 def _install_excepthook() -> None:
-    """双击 bat 启动时看不到控制台，未捕获异常必须落盘并弹窗，否则就是"闪退"。"""
+    """双击 bat 启动时看不到控制台，未捕获异常必须落盘并弹窗，否则就是"闪退"。
+
+    必须在所有第三方 / 项目导入之前安装，否则顶层 import 失败时钩子还没生效。
+    弹窗走 Windows 原生 MessageBox，不依赖 Qt（Qt 可能正是导入失败的那个）。
+    """
 
     def hook(exc_type, exc, tb) -> None:  # noqa: ANN001
         text = "".join(traceback.format_exception(exc_type, exc, tb))
-        log = data_dir() / "logs" / "error.log"
+        log = _error_log_path()
         try:
             log.parent.mkdir(parents=True, exist_ok=True)
             with log.open("a", encoding="utf-8") as handle:
@@ -33,10 +42,13 @@ def _install_excepthook() -> None:
         except OSError:
             pass
         try:
-            QMessageBox.critical(
-                None,
-                "程序异常",
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(
+                0,
                 f"{text[-1500:]}\n\n详细信息已写入：\n{log}",
+                "DiskSentinel 程序异常",
+                0x10,  # MB_ICONERROR
             )
         except Exception:  # noqa: BLE001
             pass
@@ -44,8 +56,10 @@ def _install_excepthook() -> None:
     sys.excepthook = hook
 
 
+_install_excepthook()
+
+
 def main() -> int:
-    _install_excepthook()
     app = QApplication(sys.argv)
     app.setApplicationName("DiskSentinel")
     app.setApplicationDisplayName("磁盘哨兵")

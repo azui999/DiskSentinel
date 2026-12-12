@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -136,6 +137,25 @@ def _num(value: Any) -> int | float | None:
     return None
 
 
+def _ata_raw_number(raw_block: dict[str, Any]) -> int | float | None:
+    """取 ATA 属性的真实数值：优先 smartctl 已解析好的 raw.string 首数字。
+
+    希捷(ST 开头)等厂商会把多个值打包进 48-bit 的 raw.value，例如温度
+    55834574885 = 0xD00000025，低 8 位 0x25(37) 才是当前温度，高位是
+    厂商自定义的 min/max 等记录；通电时间则是 '2243h+06m+25.439s' 这种
+    复合编码。直接拿 raw.value 会得到「55834574885°C」这种离谱结果。
+    raw.string 是 smartctl 按厂商格式解析后的人话值（'37 (0 13 0 0 0)'、
+    '30 (Min/Max 26/30)'、'2243h+06m+25.439s'），开头的数字就是正确值。
+    """
+    text = str(raw_block.get("string") or "").strip()
+    if text:
+        match = re.match(r"^\s*(-?\d+(?:\.\d+)?)", text)
+        if match:
+            value = float(match.group(1))
+            return int(value) if value.is_integer() else value
+    return _num(raw_block.get("value"))
+
+
 def _from_ata(raw: dict[str, Any], out: dict[str, Any]) -> None:
     table = (raw.get("ata_smart_attributes") or {}).get("table") or []
     by_id: dict[int, dict[str, Any]] = {}
@@ -151,16 +171,7 @@ def _from_ata(raw: dict[str, Any], out: dict[str, Any]) -> None:
         item = by_id.get(attr_id)
         if item is None:
             continue
-        raw_block = item.get("raw") or {}
-        value = _num(raw_block.get("value"))
-        if value is None:
-            # 部分属性 raw.value 为 0 而真实值在字符串里（形如 "0/0" 或 "12 (Min/Max 10/40)"）
-            text = str(raw_block.get("string") or "").strip()
-            head = text.split()[0] if text else ""
-            try:
-                value = int(float(head))
-            except (TypeError, ValueError):
-                value = None
+        value = _ata_raw_number(item.get("raw") or {})
         if value is None:
             continue
         out[key] = value
