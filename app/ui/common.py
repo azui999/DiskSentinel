@@ -1,13 +1,47 @@
-"""文件功能页签共用的界面组件：统计卡、后台任务线程、大小格式化。"""
+"""共用界面组件：下拉框、统计卡、后台任务线程、大小格式化。"""
 from __future__ import annotations
 
 from typing import Any, Callable
 
-from PySide6.QtCore import QThread, Signal
-from PySide6.QtWidgets import QFrame, QLabel, QVBoxLayout, QWidget
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtWidgets import QComboBox, QFrame, QLabel, QListView, QProxyStyle, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget
 
 from .. import verify
 from . import theme
+
+
+class _ComboPopupStyle(QProxyStyle):
+    """使用普通列表弹层，关闭菜单式弹层额外的上下滚动区域。"""
+
+    def styleHint(self, hint: QStyle.StyleHint, option=None, widget=None, returnData=None) -> int:
+        if hint == QStyle.SH_ComboBox_Popup:
+            return 0
+        return super().styleHint(hint, option, widget, returnData)
+
+
+class StyledComboBox(QComboBox):
+    """统一使用列表式弹层，让选项行高、留白和选中效果按公共样式绘制。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        # 单独持有代理样式，不能复用并接管 QApplication 全局样式的所有权。
+        self._popup_style = _ComboPopupStyle("Fusion")
+        self._popup_style.setParent(self)
+        self.setStyle(self._popup_style)
+        view = QListView(self)
+        view.setObjectName("ComboPopup")
+        view.setUniformItemSizes(True)
+        view.setMouseTracking(True)
+        view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setView(view)
+        # 设置视图后再指定标准列表委托，避免被下拉框的平台菜单委托覆盖。
+        view.setItemDelegate(QStyledItemDelegate(view))
+        self.setMaxVisibleItems(10)
+        # 弹层采用实心矩形边框，避免透明圆角与原生阴影组合后出现黑边。
+        popup = view.window()
+        popup.setObjectName("ComboPopupWindow")
+        popup.setWindowFlag(Qt.NoDropShadowWindowHint, True)
+        popup.setAttribute(Qt.WA_StyledBackground, True)
 
 
 def fmt_size(size: int) -> str:

@@ -2,39 +2,34 @@
 setlocal
 cd /d "%~dp0"
 
-rem è®°å½•å¹¶åˆ‡æ¢æŽ§åˆ¶å°ä»£ç é¡µï¼šæœ¬æ–‡ä»¶æ˜¯ UTF-8 æ—  BOMï¼Œä¸­æ–‡ç³»ç»Ÿ cmd é»˜è®¤ 936(GBK) ä¼šä¹±ç 
-for /f "tokens=2 delims=:. " %%a in ('chcp') do set "_OLDCP=%%a"
-chcp 65001 >nul
+rem ±¾½Å±¾Ê¹ÓÃ GBK ±àÂëºÍ CRLF »»ÐÐ£¬¼æÈÝ Windows ÖÐÎÄÃüÁîÐÐ¡£
 
-rem ä»¥ç®¡ç†å‘˜èº«ä»½å¯åŠ¨ï¼šsmartctl éœ€è¦ç®¡ç†å‘˜æƒé™æ‰èƒ½è¯»å–é”™è¯¯æ—¥å¿—ã€è‡ªæ£€æ—¥å¿—ä¸Žå®¹é‡ç­‰è¯†åˆ«ä¿¡æ¯ã€‚
-rem å±žæ€§æ•°æ®æœ¬èº«åœ¨æ™®é€šæƒé™ä¸‹ä¹Ÿèƒ½è¯»ï¼Œæ‰€ä»¥ run.bat ä¹Ÿå¯ç”¨ï¼Œåªæ˜¯æ•°æ®å°‘ä¸€éƒ¨åˆ†ã€‚
+rem ÒÔ¹ÜÀíÔ±Éí·ÝÆô¶¯£ºsmartctl ÐèÒª¹ÜÀíÔ±È¨ÏÞ²ÅÄÜ¶ÁÈ¡´íÎóÈÕÖ¾¡¢×Ô¼ìÈÕÖ¾ÓëÈÝÁ¿µÈÊ¶±ðÐÅÏ¢¡£
+rem ÊôÐÔÊý¾Ý±¾ÉíÔÚÆÕÍ¨È¨ÏÞÏÂÒ²ÄÜ¶Á£¬ËùÒÔ run.bat Ò²¿ÉÓÃ£¬Ö»ÊÇÊý¾ÝÉÙÒ»²¿·Ö¡£
 set "PYEXE=%~dp0.venv\Scripts\python.exe"
 
-rem å…³é”®ï¼š.venv å­˜åœ¨ != ä¾èµ–è£…å¥½äº†ï¼Œè‡ªæ£€ä¸è¿‡å°±åˆ«ææƒå¯åŠ¨ï¼Œå¦åˆ™ pythonw ä¼šé™é»˜é—ªé€€
+rem ¹Ø¼ü£º.venv ´æÔÚ != ÒÀÀµ×°ºÃÁË£¬×Ô¼ì²»¹ý¾Í±ðÌáÈ¨Æô¶¯£¬·ñÔò pythonw »á¾²Ä¬ÉÁÍË
 if not exist "%PYEXE%" goto :need_init
 "%PYEXE%" -c "import PySide6, pyqtgraph" >nul 2>&1
 if errorlevel 1 goto :need_init
 goto :launch
 
 :need_init
-echo [DiskSentinel] çŽ¯å¢ƒæœªå°±ç»ªï¼šè¯·å…ˆåŒå‡» run.bat è¿è¡Œä¸€æ¬¡ï¼Œå®Œæˆåˆå§‹åŒ–åŽå†ä½¿ç”¨æœ¬è„šæœ¬ã€‚
-chcp %_OLDCP% >nul
+echo [DiskSentinel] »·¾³Î´¾ÍÐ÷£ºÇëÏÈË«»÷ run.bat ÔËÐÐÒ»´Î£¬Íê³É³õÊ¼»¯ºóÔÙÊ¹ÓÃ±¾½Å±¾¡£
 pause
 exit /b 1
 
 :launch
-rem ææƒè¿è¡Œ pythonwï¼ˆæ— æŽ§åˆ¶å°çª—å£ï¼‰ï¼Œå¼‚å¸¸ä¼šå†™å…¥ data\logs\error.log å¹¶å¼¹çª—æç¤º
+rem ÌáÈ¨ÔËÐÐ pythonw£¨ÎÞ¿ØÖÆÌ¨´°¿Ú£©£¬Òì³£»áÐ´Èë data\logs\error.log ²¢µ¯´°ÌáÊ¾
 set "GUIEXE=%~dp0.venv\Scripts\pythonw.exe"
 if not exist "%GUIEXE%" set "GUIEXE=%PYEXE%"
 
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; try { Start-Process -FilePath '%GUIEXE%' -ArgumentList 'main.py' -Verb RunAs -WorkingDirectory '%~dp0' -ErrorAction Stop } catch { Write-Host $_.Exception.Message; exit 1 }"
 if errorlevel 1 (
     echo.
-    echo ææƒå¯åŠ¨å¤±è´¥ï¼šè¯·åœ¨ UAC æç¤ºä¸­ç‚¹å‡»ã€Œæ˜¯ã€ï¼Œæˆ–æ”¹ç”¨ run.bat ä»¥æ™®é€šæƒé™å¯åŠ¨ã€‚
-    chcp %_OLDCP% >nul
+    echo ÌáÈ¨Æô¶¯Ê§°Ü£ºÇëÔÚ UAC ÌáÊ¾ÖÐµã»÷¡¸ÊÇ¡¹£¬»ò¸ÄÓÃ run.bat ÒÔÆÕÍ¨È¨ÏÞÆô¶¯¡£
     pause
     exit /b 1
 )
-chcp %_OLDCP% >nul
 endlocal
 exit /b 0

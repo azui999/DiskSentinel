@@ -11,7 +11,6 @@ from typing import Any
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QComboBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -27,7 +26,7 @@ from PySide6.QtWidgets import (
 from .. import difftree, pairing, verify, watch
 from ..pairing import PairStore
 from . import theme
-from .common import fmt_size
+from .common import StyledComboBox, fmt_size
 from .diff_trees import DiffTrees, TreePanel
 
 _STATUS_TEXT = {
@@ -57,7 +56,7 @@ class HistoryTab(QWidget):
         title = QLabel("校验历史")
         title.setObjectName("SectionTitle")
         top.addWidget(title)
-        self.filter_combo = QComboBox()
+        self.filter_combo = StyledComboBox()
         self.filter_combo.addItems(["全部记录", "只看单盘自检", "只看盘对校验"])
         self.filter_combo.currentIndexChanged.connect(self._render_list)
         top.addWidget(self.filter_combo)

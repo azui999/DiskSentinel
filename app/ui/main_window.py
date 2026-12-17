@@ -1,6 +1,6 @@
 """主窗口。
 
-交互原则：不做任何自动行为——扫描、检测、保存快照全部由用户点击并二次确认。
+交互原则：启动时自动扫描，用户选中未检测硬盘时自动保存首次快照；手动检测需二次确认。
 采集在子线程执行，避免 smartctl 卡住时界面假死。
 """
 from __future__ import annotations
@@ -18,7 +18,6 @@ from PySide6.QtGui import QColor, QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
-    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -46,6 +45,7 @@ from .. import backup, collector, normalize, report
 from ..collector import CollectError, DiskDevice, Snapshot
 from ..store import Store
 from . import theme
+from .common import StyledComboBox
 from .recycle_bin import RecycleBinDialog
 
 pg.setConfigOptions(antialias=True, background="#ffffff", foreground="#6b7280")
@@ -56,7 +56,8 @@ BADGE = {
     "warning": ("注意", "#fdf3e3", "#b45309"),
     "crit": ("警告", "#fdeaea", "#b91c1c"),
     "error": ("警告", "#fdeaea", "#b91c1c"),
-    "info": ("未检测", "#f1f3f5", "#6b7280"),
+    "info": ("提示", "#eef1f5", "#64748b"),
+    "unknown": ("无法判断", "#f1f3f5", "#6b7280"),
     "none": ("未检测", "#f1f3f5", "#6b7280"),
 }
 
@@ -91,11 +92,25 @@ class Worker(QThread):
 # 小部件
 # --------------------------------------------------------------------------- #
 
-class DiskItemWidget(QWidget):
+class DiskItemWidget(QFrame):
     def __init__(
-        self, title: str, subtitle: str, badge: str, muted: bool = False
+        self, title: str, subtitle: str, badge: str, muted: bool = False,
+        health_level: str | None = None,
     ) -> None:
         super().__init__()
+        if health_level is not None:
+            # 底色保留上次健康结论，选中时只加边框，不用蓝底遮住风险颜色。
+            background = {
+                "ok": "#e8f6ee", "info": "#eef1f5",
+                "warn": "#fdf3e3", "crit": "#fdeaea",
+            }.get(health_level, "#eef1f5")
+            self.setObjectName("HealthDiskItem")
+            self.setStyleSheet(
+                f"QFrame#HealthDiskItem {{ background:{background};"
+                "border:1px solid transparent; border-radius:8px; }"
+                "QFrame#HealthDiskItem[selected=\"true\"] {"
+                f"border-color:{theme.ACCENT}; }}"
+            )
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(2)
@@ -182,10 +197,23 @@ class MainWindow(QMainWindow):
         self._user_pick = False
         self._last_report: report.Report | None = None
         self._backup_worker: Worker | None = None
+        # 会话检测状态与历史快照分开，旧的良好记录不能代表本次读取已经成功。
+        self._checked_this_session: dict[str, str] = {}
+        self._collection_errors: dict[str, str] = {}
+        self._scan_completed = False
+        self._scan_error = ""
+        self._operation = ""
+        self._active_collect_identity: str | None = None
+        self._view_snapshot_id: str | None = None
+        # 保留线程直到 finished，关闭窗口时异步等待，避免销毁仍在运行的 QThread。
+        self._health_workers: set[Worker] = set()
+        self._close_pending = False
 
         self._build_ui()
         self._load_archived_only()
         self._update_status_bar()
+        # 等界面初始化完成后复用扫描按钮的逻辑，启动时直接查找已接入硬盘。
+        QTimer.singleShot(0, self.on_scan)
 
     # ------------------------------------------------------------------ #
     # 构造界面
@@ -218,7 +246,7 @@ class MainWindow(QMainWindow):
         title.setObjectName("AppTitle")
         bar.addWidget(title)
 
-        subtitle = QLabel("磁盘哨兵 · 数据保存在项目目录")
+        subtitle = QLabel("磁盘哨兵 · 硬盘健康与文件维护")
         subtitle.setObjectName("Faint")
         bar.addWidget(subtitle)
 
@@ -238,6 +266,11 @@ class MainWindow(QMainWindow):
 
         # 顶栏只放两个模式开关（连体分段样式）；「数据目录」在底部状态栏，
         # 「扫描/检测」贴近左侧列表，右上角不再堆按钮。
+        mode_switch = QFrame()
+        mode_switch.setObjectName("ModeSwitcher")
+        mode_layout = QHBoxLayout(mode_switch)
+        mode_layout.setContentsMargins(3, 3, 3, 3)
+        mode_layout.setSpacing(2)
         self.btn_mode_health = QPushButton("硬盘健康")
         self.btn_mode_health.setObjectName("ModeFirst")
         self.btn_mode_health.setCheckable(True)
@@ -245,7 +278,7 @@ class MainWindow(QMainWindow):
         self.btn_mode_health.setToolTip(
             "硬盘 SMART 健康监控：检测硬盘、保存快照、趋势与健康报告。"
         )
-        bar.addWidget(self.btn_mode_health)
+        mode_layout.addWidget(self.btn_mode_health)
 
         self.btn_mode_files = QPushButton("文件功能")
         self.btn_mode_files.setObjectName("ModeSecond")
@@ -253,7 +286,8 @@ class MainWindow(QMainWindow):
         self.btn_mode_files.setToolTip(
             "冷备硬盘文件管理：文件比对、内容校验，检查两块备份盘的同步与文件状态。"
         )
-        bar.addWidget(self.btn_mode_files)
+        mode_layout.addWidget(self.btn_mode_files)
+        bar.addWidget(mode_switch)
 
         mode_group = QButtonGroup(self)
         mode_group.setExclusive(True)
@@ -362,6 +396,7 @@ class MainWindow(QMainWindow):
         self.disk_list = QListWidget()
         self.disk_list.setSelectionMode(QListWidget.SingleSelection)
         self.disk_list.currentRowChanged.connect(self.on_disk_selected)
+        self.disk_list.itemSelectionChanged.connect(self._update_disk_selection)
         self.disk_list.itemPressed.connect(self._mark_user_pick)
         self.disk_list.itemActivated.connect(self._mark_user_pick)
         self.disk_list.installEventFilter(self)
@@ -436,7 +471,36 @@ class MainWindow(QMainWindow):
         self.offline_notice.hide()
         panel_layout.addWidget(self.offline_notice)
 
+        # 全局快照选择控制概览、属性、报告和原始数据，趋势也截止到该次检测。
+        self.record_bar = QFrame()
+        self.record_bar.setObjectName("RecordBar")
+        record_layout = QVBoxLayout(self.record_bar)
+        record_layout.setContentsMargins(14, 10, 14, 10)
+        record_layout.setSpacing(7)
+        record_selector = QHBoxLayout()
+        record_selector.setSpacing(10)
+        record_title = QLabel("检测记录")
+        record_title.setObjectName("SectionTitle")
+        record_selector.addWidget(record_title)
+        self.health_snapshot_combo = StyledComboBox()
+        self.health_snapshot_combo.setMinimumWidth(220)
+        self.health_snapshot_combo.currentIndexChanged.connect(self._on_health_snapshot_changed)
+        record_selector.addWidget(self.health_snapshot_combo)
+        record_selector.addStretch(1)
+        # 将本次会话状态单独呈现，避免重复时间和长提示挤在同一行。
+        self.record_session = QLabel("本次未检测")
+        self.record_session.setObjectName("SessionBadge")
+        self.record_session.setAlignment(Qt.AlignCenter)
+        record_selector.addWidget(self.record_session)
+        record_layout.addLayout(record_selector)
+        self.record_status = QLabel("")
+        self.record_status.setWordWrap(True)
+        record_layout.addWidget(self.record_status)
+        self.record_bar.hide()
+        panel_layout.addWidget(self.record_bar)
+
         self.tabs = QTabWidget()
+        self.tabs.setObjectName("HealthTabs")
         self.tabs.setDocumentMode(True)
         self.tabs.hide()
 
@@ -457,7 +521,7 @@ class MainWindow(QMainWindow):
     def _build_overview_tab(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setContentsMargins(0, 8, 0, 0)
         layout.setSpacing(12)
 
         self.header_card = QFrame()
@@ -500,7 +564,7 @@ class MainWindow(QMainWindow):
         # 健康结论卡：用户只想知道"这盘还能不能用"，所以结论放在最上面，
         # 参数明细留在下面按需查看。
         self.verdict_card = QFrame()
-        self.verdict_card.setObjectName("Card")
+        self.verdict_card.setObjectName("VerdictCard")
         verdict_layout = QHBoxLayout(self.verdict_card)
         verdict_layout.setContentsMargins(16, 12, 16, 12)
         verdict_layout.setSpacing(12)
@@ -535,10 +599,10 @@ class MainWindow(QMainWindow):
 
         cards = QHBoxLayout()
         cards.setSpacing(12)
-        self.card_status = StatCard("总体状态")
+        self.card_status = StatCard("综合健康结论")
         self.card_hours = StatCard("通电时间")
-        self.card_temp = StatCard("当前温度")
-        self.card_wear = StatCard("寿命消耗")
+        self.card_temp = StatCard("检测温度")
+        self.card_wear = StatCard("剩余寿命估算")
         for card in (self.card_status, self.card_hours, self.card_temp, self.card_wear):
             cards.addWidget(card, 1)
         layout.addLayout(cards)
@@ -554,27 +618,44 @@ class MainWindow(QMainWindow):
         self.notice.hide()
         layout.addWidget(self.notice)
 
-        table_title = QLabel("指标明细")
+        # 表格与说明共用一个卡片，保持标题、数据列和滚动区域的边界一致。
+        metrics_card = QFrame()
+        metrics_card.setObjectName("Card")
+        metrics_layout = QVBoxLayout(metrics_card)
+        metrics_layout.setContentsMargins(14, 12, 14, 6)
+        metrics_layout.setSpacing(8)
+        metrics_header = QHBoxLayout()
+        table_title = QLabel("关键指标")
         table_title.setObjectName("SectionTitle")
-        layout.addWidget(table_title)
+        metrics_header.addWidget(table_title)
+        metrics_header.addStretch(1)
+        self.metrics_context = QLabel("")
+        self.metrics_context.setObjectName("Faint")
+        metrics_header.addWidget(self.metrics_context)
+        metrics_layout.addLayout(metrics_header)
 
         self.metrics_table = QTableWidget(0, 5)
         self.metrics_table.setHorizontalHeaderLabels(["指标", "本次", "上次", "变化", "类型"])
+        for column in range(5):
+            alignment = Qt.AlignLeft if column == 0 else Qt.AlignRight
+            self.metrics_table.horizontalHeaderItem(column).setTextAlignment(alignment | Qt.AlignVCenter)
         self.metrics_table.verticalHeader().setVisible(False)
         self.metrics_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.metrics_table.setSelectionMode(QTableWidget.NoSelection)
         self.metrics_table.setShowGrid(False)
-        self.metrics_table.setAlternatingRowColors(False)
+        self.metrics_table.setAlternatingRowColors(True)
         header = self.metrics_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.Stretch)
         for column in range(1, 5):
             header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
-        layout.addWidget(self.metrics_table, 1)
+        metrics_layout.addWidget(self.metrics_table, 1)
+        layout.addWidget(metrics_card, 1)
         return page
 
     def _build_attrs_tab(self) -> QWidget:
         """对标 CrystalDiskInfo 的完整属性表。"""
         page = QWidget()
+        page.setObjectName("HealthContent")
         layout = QVBoxLayout(page)
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
@@ -605,7 +686,7 @@ class MainWindow(QMainWindow):
             self.attrs_hint.setText("尚无快照，点击【立即检测】后可查看完整属性表")
             return
 
-        self.attrs_hint.setText(f"当前展示最新一次快照：{_format_snapshot_id(snapshot_id)}（鼠标悬停可查看各项说明）")
+        self.attrs_hint.setText(f"当前展示检测快照：{_format_snapshot_id(snapshot_id)}（鼠标悬停可查看各项说明）")
         table = (raw.get("ata_smart_attributes") or {}).get("table") or []
 
         if table:
@@ -675,6 +756,7 @@ class MainWindow(QMainWindow):
 
     def _build_trend_tab(self) -> QWidget:
         page = QWidget()
+        page.setObjectName("HealthContent")
         layout = QVBoxLayout(page)
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
@@ -682,13 +764,13 @@ class MainWindow(QMainWindow):
         bar = QHBoxLayout()
         bar.setSpacing(8)
         bar.addWidget(QLabel("指标"))
-        self.metric_combo = QComboBox()
+        self.metric_combo = StyledComboBox()
         self.metric_combo.currentIndexChanged.connect(self._redraw_trend)
         bar.addWidget(self.metric_combo)
 
         bar.addSpacing(10)
         bar.addWidget(QLabel("对比"))
-        self.metric_combo2 = QComboBox()
+        self.metric_combo2 = StyledComboBox()
         self.metric_combo2.setToolTip(
             "在同一张图上叠加第二个指标（用右侧 Y 轴），方便看两个量之间的关系，\n"
             "例如温度升高时寿命消耗是否加快。"
@@ -721,6 +803,12 @@ class MainWindow(QMainWindow):
         self.plot.getAxis("right").linkToView(self._second_view)
         self._second_view.setXLink(self.plot.getViewBox())
         self.plot.getViewBox().sigResized.connect(self._sync_second_view)
+        # 数据不足时显示明确的空状态，不展示与检测记录无关的默认 0~1 坐标轴。
+        self.trend_empty = QLabel("")
+        self.trend_empty.setAlignment(Qt.AlignCenter)
+        self.trend_empty.setWordWrap(True)
+        layout.addWidget(self.trend_empty, 1)
+        self.plot.hide()
         layout.addWidget(self.plot, 1)
         return page
 
@@ -732,6 +820,7 @@ class MainWindow(QMainWindow):
 
     def _build_report_tab(self) -> QWidget:
         page = QWidget()
+        page.setObjectName("HealthContent")
         layout = QVBoxLayout(page)
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
@@ -753,6 +842,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(bar)
 
         self.report_view = QTextBrowser()
+        self.report_view.document().setDocumentMargin(14)
         self.report_view.setOpenExternalLinks(False)
         layout.addWidget(self.report_view, 1)
         return page
@@ -884,6 +974,7 @@ class MainWindow(QMainWindow):
 
     def _build_raw_tab(self) -> QWidget:
         page = QWidget()
+        page.setObjectName("HealthContent")
         layout = QVBoxLayout(page)
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
@@ -891,8 +982,8 @@ class MainWindow(QMainWindow):
         bar = QHBoxLayout()
         bar.setSpacing(8)
         bar.addWidget(QLabel("快照"))
-        self.snapshot_combo = QComboBox()
-        self.snapshot_combo.currentIndexChanged.connect(self._redraw_raw)
+        self.snapshot_combo = StyledComboBox()
+        self.snapshot_combo.currentIndexChanged.connect(self._on_raw_snapshot_changed)
         bar.addWidget(self.snapshot_combo)
         bar.addStretch(1)
         self.raw_path_label = QLabel("")
@@ -901,6 +992,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(bar)
 
         self.raw_view = QPlainTextEdit()
+        self.raw_view.setObjectName("RawData")
         self.raw_view.setReadOnly(True)
         self.raw_view.setLineWrapMode(QPlainTextEdit.NoWrap)
         font = QFont("Consolas")
@@ -1034,7 +1126,10 @@ class MainWindow(QMainWindow):
     def _set_busy(self, busy: bool, message: str = "") -> None:
         self._busy = busy
         self.btn_scan.setEnabled(not busy)
-        self.btn_collect.setEnabled(not busy and self.current_device is not None)
+        self.btn_collect.setEnabled(not busy and self.current_device is not None and self.current_device.reachable)
+        # 操作期间固定当前选择，避免连续点选导致检测结果与选中硬盘错位。
+        self.disk_list.setEnabled(not busy)
+        self.health_snapshot_combo.setEnabled(not busy and self.health_snapshot_combo.count() > 0)
         if message:
             self.statusBar().showMessage(message)
 
@@ -1043,9 +1138,25 @@ class MainWindow(QMainWindow):
         worker = Worker(task, self)
         worker.succeeded.connect(lambda result: self._finish(on_ok, result))
         worker.failed.connect(self._fail)
+        self._health_workers.add(worker)
+        worker.finished.connect(lambda w=worker: self._health_worker_finished(w))
         worker.finished.connect(worker.deleteLater)
         self._worker = worker
         worker.start()
+
+    def _health_worker_finished(self, worker: Worker) -> None:
+        """线程真正退出后才允许关闭窗口，不在主线程阻塞等待磁盘超时。"""
+        self._health_workers.discard(worker)
+        if self._close_pending and not self._health_workers:
+            self.close()
+
+    def closeEvent(self, event: Any) -> None:  # noqa: N802
+        if self._health_workers:
+            self._close_pending = True
+            event.ignore()
+            self.statusBar().showMessage("正在等待硬盘操作结束，完成后将自动关闭…")
+            return
+        super().closeEvent(event)
 
     def _finish(self, on_ok: Callable[[Any], None], result: Any) -> None:
         self._set_busy(False)
@@ -1055,9 +1166,18 @@ class MainWindow(QMainWindow):
     def _fail(self, message: str) -> None:
         self._set_busy(False)
         self._worker = None
+        # 失败提示跟随硬盘身份保存；切换后返回也不能把旧结果当作本次成功。
+        if self._operation == "collect" and self._active_collect_identity:
+            self._collection_errors[self._active_collect_identity] = message
+        elif self._operation == "scan":
+            self._scan_error = message
+        self._operation = ""
+        self._active_collect_identity = None
         self._set_scanning(False)
-        self._refresh_detail()
+        self._rebuild_list(self.devices, self._selected_identity())
         self.statusBar().showMessage("操作失败", 5000)
+        if self._close_pending:
+            return
         box = QMessageBox(self)
         box.setWindowTitle("操作失败")
         box.setIcon(QMessageBox.Warning)
@@ -1079,15 +1199,21 @@ class MainWindow(QMainWindow):
 
         for device in devices:
             key = self.store.find_key(device)
-            badge = "已归档" if key else "新设备"
+            # 使用最近一次快照的实际检测日期，扫描或登记时间不代表完成过检测。
+            history = self.store.history(key) if key else []
+            badge = "新设备"
+            if history:
+                badge = str(history[-1].get("timestamp") or "")[:10] or "未检测"
+            if not device.reachable or device.identity in self._collection_errors:
+                badge = "读取失败"
             subtitle = f"{device.capacity_text} · {device.serial or '无序列号'}"
-            self._add_row(device.model or device.name, subtitle, badge, device, key)
+            self._add_row(device.model or device.name, subtitle, badge, device, key, history=history)
 
         connected_keys = {
             self.store.find_key(device) for device in devices if self.store.find_key(device)
         }
         connected_serials = {
-            device.serial.strip().upper()
+            (device.serial.strip().upper(), device.model)
             for device in devices
             if device.serial.strip()
         }
@@ -1096,18 +1222,18 @@ class MainWindow(QMainWindow):
             if key in connected_keys:
                 continue
             # 同序列号但 key 不同（历史脏数据）的条目也不再重复显示
-            if str(entry.get("serial") or "").strip().upper() in connected_serials:
+            if (str(entry.get("serial") or "").strip().upper(), entry.get("model", "")) in connected_serials:
                 continue
             archived.append((key, entry))
 
         if archived:
             if devices:
                 # 分组说明行：把"在线"和"只是之前记录过"分开，避免用户把历史条目当成故障盘
-                self._add_group_row("以下未接入本机 · 仅历史记录")
+                self._add_group_row("以下本次未发现 · 仅历史记录")
             for key, entry in archived:
                 subtitle = f"{_capacity_text(entry.get('capacity_bytes', 0))} · {entry.get('serial') or '无序列号'}"
                 self._add_row(
-                    entry.get("model") or key, subtitle, "未接入", None, key, muted=True
+                    entry.get("model") or key, subtitle, "未发现", None, key, muted=True
                 )
 
         if self._rows:
@@ -1118,9 +1244,13 @@ class MainWindow(QMainWindow):
             elif online:
                 self.left_hint.setText(f"已接入 {online} 块硬盘")
             else:
-                self.left_hint.setText("未接入本机硬盘，以下均为历史记录")
+                self.left_hint.setText("本次未发现可识别的硬盘，以下均为历史记录")
         else:
             self.left_hint.setText("尚未扫描到硬盘")
+        if self._scan_error:
+            self.left_hint.setText("本次扫描失败，列表信息可能已过期，请重新扫描")
+        elif not self._scan_completed:
+            self.left_hint.setText("尚未完成扫描，当前仅显示历史记录")
 
         # 启动/重建后默认不选中任何硬盘，右侧显示「未选择硬盘」占位；
         # 只有重扫后能找回原选中盘（keep_identity）时才恢复选中。
@@ -1152,13 +1282,45 @@ class MainWindow(QMainWindow):
         device: DiskDevice | None,
         key: str | None,
         muted: bool = False,
+        history: list[dict[str, Any]] | None = None,
     ) -> None:
         item = QListWidgetItem()
-        item.setSizeHint(QSize(0, 54))
+        item.setSizeHint(QSize(0, 64))
         self.disk_list.addItem(item)
-        widget = DiskItemWidget(title, subtitle, badge, muted=muted)
+        # 在线与未接入硬盘都复用详情页的报告规则，不能仅用 SMART 总体状态着色。
+        if history is None:
+            history = self.store.history(key) if key else []
+        health_report = None
+        if history:
+            raw = self.store.load_raw(key, str(history[-1].get("snapshot_id"))) if key else None
+            health_report = report.build(
+                history, raw, model=title, is_ssd=device.is_ssd if device else None
+            )
+        widget = DiskItemWidget(
+            title, subtitle, badge, muted=muted,
+            health_level=health_report.level if health_report else None,
+        )
+        if health_report:
+            widget.setToolTip(
+                f"上次检测：{history[-1].get('timestamp', '')}\n"
+                f"健康结论：{health_report.level_text}\n{health_report.headline}"
+            )
+        if device and (not device.reachable or device.identity in self._collection_errors):
+            error = self._collection_errors.get(device.identity) or device.error
+            widget.setToolTip(f"读取失败：{error}\n底色仅表示上次记录的健康结论，请重新扫描或重试检测。")
         self.disk_list.setItemWidget(item, widget)
         self._rows.append((device, key))
+
+    def _update_disk_selection(self) -> None:
+        """同步硬盘块的选中边框，让健康底色在选中、取消选中时保持一致。"""
+        for index in range(self.disk_list.count()):
+            item = self.disk_list.item(index)
+            widget = self.disk_list.itemWidget(item)
+            if isinstance(widget, DiskItemWidget):
+                widget.setProperty("selected", item.isSelected())
+                widget.style().unpolish(widget)
+                widget.style().polish(widget)
+                widget.update()
 
     def _add_group_row(self, text: str) -> None:
         item = QListWidgetItem()
@@ -1172,8 +1334,9 @@ class MainWindow(QMainWindow):
     # 动作
     # ------------------------------------------------------------------ #
     def on_scan(self) -> None:
-        if self._busy:
+        if self._busy or self._close_pending:
             return
+        self._operation = "scan"
         self._set_scanning(True)
         self._run(collector.scan_devices, self._on_scanned, "正在扫描硬盘…")
 
@@ -1182,6 +1345,7 @@ class MainWindow(QMainWindow):
         self.btn_scan.setText("扫描中…" if scanning else "扫描硬盘")
         self.btn_scan.setEnabled(not scanning)
         if scanning:
+            self.record_bar.hide()
             self.placeholder.hide()
             self.tabs.hide()
             self.offline_notice.hide()
@@ -1192,12 +1356,17 @@ class MainWindow(QMainWindow):
 
     def _on_scanned(self, devices: list[DiskDevice]) -> None:
         self._set_scanning(False)
+        self._operation = ""
+        self._scan_completed = True
+        self._scan_error = ""
         self.devices = devices
         # 只沿用"用户自己选中过"的那块盘；用户没选就保持未选中状态
         keep = self._selected_identity()
         self._rebuild_list(devices, keep)
         reachable = [d for d in devices if d.reachable]
-        self.statusBar().showMessage(f"扫描完成，发现 {len(reachable)} 块可访问硬盘", 6000)
+        self.statusBar().showMessage(
+            f"扫描完成：{len(reachable)} 块可访问，{len(devices) - len(reachable)} 块读取失败", 6000
+        )
 
     def _selected_identity(self) -> str | None:
         if self.current_device is not None:
@@ -1209,6 +1378,10 @@ class MainWindow(QMainWindow):
     def _mark_user_pick(self, *_args: Any) -> None:
         """鼠标点选/回车确认 = 用户真的想切换这块盘。"""
         self._user_pick = True
+        # 同一行重试不会触发 currentRowChanged，鼠标点按或回车也安排一次处理。
+        if _args and isinstance(_args[0], QListWidgetItem):
+            row = self.disk_list.row(_args[0])
+            QTimer.singleShot(0, lambda r=row: self._apply_row_if_user(r))
 
     def eventFilter(self, obj: Any, event: Any) -> bool:  # noqa: N802 (Qt 命名)
         # 键盘上下键同样是用户主动选择
@@ -1260,6 +1433,8 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, lambda r=row: self._apply_row_if_user(r))
 
     def _apply_row_if_user(self, row: int) -> None:
+        if self._busy or row != self.disk_list.currentRow():
+            return
         picked = self._user_pick
         self._user_pick = False
         if not picked:
@@ -1271,16 +1446,22 @@ class MainWindow(QMainWindow):
             return
         device, key = self._rows[row]
         self._apply_selection(device, key)
+        # 仅在用户主动选中在线且没有快照的硬盘时，免确认执行首次检测。
+        if device is not None and device.reachable and (key is None or not self.store.history(key)):
+            self._start_collect(confirm=False)
 
     def _apply_selection(self, device: DiskDevice | None, key: str | None) -> None:
         self.current_device = device
         self.current_key = key
-        self.btn_collect.setEnabled(device is not None and not self._busy)
+        self._view_snapshot_id = None
+        self.btn_collect.setEnabled(device is not None and device.reachable and not self._busy)
         if device is None:
             self.btn_collect.setToolTip(
                 "该硬盘当前未接入本机，无法读取实时数据。\n"
                 "请接上硬盘后点【扫描硬盘】，再选中它进行检测。"
             )
+        elif not device.reachable:
+            self.btn_collect.setToolTip("设备识别失败，请检查连接或权限后重新扫描。")
         else:
             self.btn_collect.setToolTip(
                 "读取并保存一次 SMART 快照（只读取，不会修改硬盘内容）"
@@ -1288,11 +1469,17 @@ class MainWindow(QMainWindow):
         self._refresh_detail()
 
     def on_collect(self) -> None:
+        self._start_collect(confirm=True)
+
+    def _start_collect(self, *, confirm: bool) -> None:
+        """共用检测入口：手动点击需确认，首次自动检测直接执行。"""
         device = self.current_device
-        if device is None or self._busy:
+        if device is None or not device.reachable or self._busy or self._close_pending:
             return
-        if not self._confirm_collect(device):
+        if confirm and not self._confirm_collect(device):
             return
+        self._operation = "collect"
+        self._active_collect_identity = device.identity
         self._run(
             lambda: self._collect_task(device),
             self._on_collected,
@@ -1306,19 +1493,24 @@ class MainWindow(QMainWindow):
         return key, snapshot, metrics
 
     def _on_collected(self, result: tuple[str, Snapshot, dict[str, Any]]) -> None:
-        key, snapshot, _ = result
+        key, snapshot, metrics = result
+        self._operation = ""
+        old_identity = self._active_collect_identity
+        self._active_collect_identity = None
         self.current_key = key
         identity = snapshot.device.identity
+        # 同步重新核实后的设备对象；序列号、设备路径和档案使用同一份身份信息。
+        self.devices = [snapshot.device if d.name == snapshot.device.name else d for d in self.devices]
+        self._collection_errors.pop(old_identity or identity, None)
+        self._collection_errors.pop(identity, None)
+        if not report.assessment_gaps(metrics, snapshot.raw):
+            self._checked_this_session[identity] = snapshot.snapshot_id
+        else:
+            self._checked_this_session.pop(identity, None)
         self._rebuild_list(self.devices, identity)
         self.statusBar().showMessage(
             f"已保存快照 {snapshot.snapshot_id} · {snapshot.device.model}", 6000
         )
-        if snapshot.needs_admin:
-            self.notice_label.setText(
-                "本次未读取到 SMART 错误日志与自检日志：smartctl 需要管理员权限才能读取日志页。"
-                "属性数据不受影响，如需完整日志请以管理员身份运行本程序。"
-            )
-            self.notice.show()
 
     def _confirm_collect(self, device: DiskDevice) -> bool:
         box = QMessageBox(self)
@@ -1350,6 +1542,107 @@ class MainWindow(QMainWindow):
         self.placeholder.show()
         self.tabs.hide()
         self.offline_notice.hide()
+        self.record_bar.hide()
+
+    def _fill_health_snapshot_combo(self, history: list[dict[str, Any]]) -> None:
+        """统一选择检测记录；切换硬盘默认最新，历史记录按时间倒序展示。"""
+        self.health_snapshot_combo.blockSignals(True)
+        self.health_snapshot_combo.clear()
+        for index, row in enumerate(reversed(history)):
+            snapshot_id = str(row.get("snapshot_id") or "")
+            text = str(row.get("timestamp") or "未知时间").replace("T", " ")
+            self.health_snapshot_combo.addItem(("最新 · " if index == 0 else "历史 · ") + text, snapshot_id)
+        if self._view_snapshot_id:
+            index = self.health_snapshot_combo.findData(self._view_snapshot_id)
+            if index >= 0:
+                self.health_snapshot_combo.setCurrentIndex(index)
+            else:
+                self._view_snapshot_id = None
+        self.health_snapshot_combo.blockSignals(False)
+        self.health_snapshot_combo.setEnabled(bool(history) and not self._busy)
+
+    def _on_health_snapshot_changed(self) -> None:
+        """只改变查看范围，不运行检测，也不生成新的快照。"""
+        chosen = self.health_snapshot_combo.currentData()
+        self._view_snapshot_id = str(chosen) if self.health_snapshot_combo.currentIndex() > 0 else None
+        self._refresh_detail()
+
+    def _on_raw_snapshot_changed(self) -> None:
+        """原始数据里的时间选择同步到整个健康页面，避免各页签展示不同记录。"""
+        index = self.health_snapshot_combo.findData(self.snapshot_combo.currentData())
+        if index >= 0 and index != self.health_snapshot_combo.currentIndex():
+            self.health_snapshot_combo.setCurrentIndex(index)
+        else:
+            self._redraw_raw()
+
+    def _update_record_status(self, history: list[dict[str, Any]]) -> None:
+        """同时表达记录时效与本次会话结果，读取失败时继续明确标注旧数据来源。"""
+        parts: list[str] = []
+        color = theme.TEXT_MUTED
+        session_text = "本次未检测"
+        session_color = theme.TEXT_MUTED
+        session_background = "#f1f3f5"
+        # 从最近记录向前找数据完整的检测，不把只保存了残缺数据算成成功维护。
+        last_valid = None
+        for row in reversed(history):
+            raw = self.store.load_raw(self.current_key, str(row.get("snapshot_id"))) if self.current_key else None
+            if not report.assessment_gaps(row, raw):
+                last_valid = row
+                break
+        if last_valid:
+            stamp = str(last_valid.get("timestamp") or "")
+            parts.append(f"最近有效检测：{stamp.replace('T', ' ')[:16]}")
+            try:
+                days = max(0, (datetime.now().date() - datetime.fromisoformat(stamp).date()).days)
+                parts.append(f"距今 {days} 天")
+                if days >= 30:
+                    parts.append("已超过 30 天，建议复检")
+                    color = theme.WARN
+            except ValueError:
+                parts.append("检测日期无法解析，请重新检测")
+        else:
+            parts.append("尚无完整的有效健康检测记录")
+
+        device = self.current_device
+        error = self._collection_errors.get(device.identity, "") if device else ""
+        if self._scan_error:
+            parts.append("本次扫描失败，设备连接状态尚未确认")
+            session_text = "扫描失败"
+            session_color = theme.CRIT
+            session_background = "#fdeaea"
+            color = theme.CRIT
+        if device and not device.reachable:
+            parts.append("设备读取失败，请检查连接或权限后重新扫描")
+            session_text = "读取失败"
+            session_color = theme.CRIT
+            session_background = "#fdeaea"
+            color = theme.CRIT
+        elif error:
+            parts.append("本次检测失败，当前显示已有记录；悬停可查看失败详情")
+            session_text = "检测失败"
+            session_color = theme.CRIT
+            session_background = "#fdeaea"
+            color = theme.CRIT
+        elif device:
+            if device.identity in self._checked_this_session:
+                session_text = "本次已检测"
+                session_color = theme.ACCENT_DARK
+                session_background = theme.ACCENT_SOFT
+            if not device.serial:
+                parts.append("设备未提供序列号，同型号同容量硬盘无法可靠区分")
+        elif not self._scan_error:
+            session_text = "仅历史记录"
+        self.record_session.setText(session_text)
+        self.record_session.setStyleSheet(
+            f"color:{session_color}; background:{session_background};"
+            "border-radius:5px; padding:5px 10px; font-size:12px;"
+        )
+        detail = error or (device.error if device else "") or self._scan_error
+        session_hint = detail or "此状态表示本次打开软件后是否检测过，硬盘健康情况请查看下方健康结论。"
+        self.record_session.setToolTip(session_hint)
+        self.record_status.setToolTip(detail)
+        self.record_status.setText(" · ".join(parts))
+        self.record_status.setStyleSheet(f"color:{color};")
 
     def _refresh_detail(self) -> None:
         device = self.current_device
@@ -1362,9 +1655,20 @@ class MainWindow(QMainWindow):
         self.scan_state.hide()
         self.placeholder.hide()
         self.tabs.show()
+        self.record_bar.show()
+        self.notice.hide()
+        self.notice_label.clear()
 
         entry = self.store.disks().get(key or "", {})
         history: list[dict[str, Any]] = self.store.history(key) if key else []
+        self._fill_health_snapshot_combo(history)
+        self._update_record_status(history)
+        # 查看某次历史时仅使用当时及之前的记录，未来数据不能进入当时的结论。
+        if self._view_snapshot_id:
+            for index, row in enumerate(history):
+                if str(row.get("snapshot_id")) == self._view_snapshot_id:
+                    history = history[:index + 1]
+                    break
         current = history[-1] if history else None
 
         model = device.model if device else entry.get("model", "")
@@ -1390,12 +1694,17 @@ class MainWindow(QMainWindow):
             else None
         )
         self._fill_header_kv(device, entry, raw)
+        if current:
+            notes = report.collection_notes(current, raw)
+            self.notice_label.setText("\n".join(notes))
+            self.notice.setVisible(bool(notes))
 
         if current is None:
             self._set_badge("none")
             for card in (self.card_status, self.card_hours, self.card_temp, self.card_wear):
                 card.set_value("—")
             self.metrics_table.setRowCount(0)
+            self.metrics_context.clear()
             hint = (
                 "该硬盘尚未保存任何快照。点击左上角【立即检测】开始第一次记录。"
                 if device
@@ -1407,8 +1716,12 @@ class MainWindow(QMainWindow):
             self._render_verdict(self._last_report)
             self._render_report(self._last_report)
             self.metric_combo.clear()
+            self.metric_combo2.clear()
+            self.snapshot_combo.blockSignals(True)
             self.snapshot_combo.clear()
+            self.snapshot_combo.blockSignals(False)
             self.plot.clear()
+            self._second_view.clear()
             self.raw_view.setPlainText("")
             self.raw_path_label.setText("")
             self.attrs_table.setRowCount(0)
@@ -1436,15 +1749,15 @@ class MainWindow(QMainWindow):
             return
 
         count = len(history)
-        last = str(history[-1].get("timestamp") or "").replace("T", " ")[:16]
+        last = str(history[-1].get("timestamp") or "").replace("T", " ")[:16] if history else ""
         if last:
             detail = f"最近一次记录于 {last}，共 {count} 次"
         else:
             detail = "还没有任何历史记录"
 
         self.offline_label.setText(
-            f"这块硬盘当前未接入本机（{detail}），上面显示的都是历史数据，不是实时状态。"
-            "若要看最新情况：把硬盘接到本机 → 点右侧【重新扫描】→ 在左侧选中它 → 【立即检测】。"
+            f"本次扫描未识别到这块硬盘（{detail}），显示的是历史数据。"
+            "可能未接入，也可能识别失败；请检查连接和权限，再【重新扫描】并检测。"
         )
         self.offline_notice.show()
 
@@ -1472,21 +1785,13 @@ class MainWindow(QMainWindow):
         )
 
     def _render_overview(self, current: dict[str, Any], history: list[dict[str, Any]]) -> None:
-        severity = str(current.get("severity") or "none")
-        self._set_badge(severity)
-
         wear = current.get("life_used")
         if wear is None and isinstance(current.get("ssd_life_left"), (int, float)):
             wear = 100 - current["ssd_life_left"]
 
-        status_text = "良好" if severity in ("ok", "info") else ("注意" if severity == "warning" else "警告")
-        status_color = BADGE.get(severity, BADGE["none"])[2]
-        if severity in ("ok", "info") and isinstance(wear, (int, float)):
-            status_text = f"良好 {max(0, 100 - int(wear))}%"
-        self.card_status.set_value(status_text, status_color)
         self.card_status.setToolTip(
-            "总体状态来自硬盘固件的自报结果（SMART healthy / failed）。\n"
-            "括号里的百分比是剩余寿命估算，仅在盘支持寿命指标时显示。"
+            "与健康报告和左侧底色采用相同的综合判断。\n"
+            "剩余寿命估算单独展示，不代表硬盘无故障或未来不会故障。"
         )
 
         hours = current.get("power_on_hours")
@@ -1511,16 +1816,19 @@ class MainWindow(QMainWindow):
 
         if isinstance(wear, (int, float)):
             color = theme.WARN if wear >= 80 else None
-            self.card_wear.set_value(f"{int(wear)} %", color)
+            self.card_wear.set_value(f"{max(0, 100 - int(wear))} %", color)
         else:
             self.card_wear.set_value("—")
         self.card_wear.setToolTip(
-            "按写入量/磨损估算的寿命消耗（NVMe 为 percentage_used）。\n"
-            "1% 表示只消耗了 1% 标称寿命，数值越低越新；\n"
-            "机械盘没有寿命概念，无该指标时显示 —。"
+            "按厂商写入磨损指标估算的剩余寿命，100% 减去寿命消耗。\n"
+            "这个百分比不是健康评分，也不是故障概率；无此指标时显示 —。"
         )
 
         previous = history[-2] if len(history) >= 2 else None
+        self.metrics_context.setText(
+            f"对比 {str(previous.get('timestamp') or '').replace('T', ' ')[:16]}"
+            if previous else "首份记录 · 暂无上次数据"
+        )
         keys = [k for k in normalize.METRIC_KEYS if k in current]
         self.metrics_table.setRowCount(len(keys))
         for row, key in enumerate(keys):
@@ -1556,7 +1864,7 @@ class MainWindow(QMainWindow):
 
     def _set_badge(self, severity: str) -> None:
         text, background, foreground = BADGE.get(severity, BADGE["none"])
-        if self.current_device is None and self.current_key:
+        if (self.current_device is None and self.current_key) or self._view_snapshot_id:
             text = f"{text} · 历史"
         self.lbl_badge.setText(text)
         self.lbl_badge.setStyleSheet(
@@ -1567,12 +1875,20 @@ class MainWindow(QMainWindow):
     def _render_verdict(self, rep: report.Report) -> None:
         """概览顶部的一句话结论：等级色条 + 结论 + 建议行动。"""
         color = theme.LEVEL_COLORS.get(rep.level, theme.INFO)
+        background = BADGE.get(rep.level, BADGE["none"])[1]
+        self.verdict_card.setStyleSheet(
+            f"QFrame#VerdictCard {{ background:{background};"
+            f"border:1px solid {background}; border-radius:10px; }}"
+        )
+        # 徽章、状态卡和文字结论始终采用同一份综合报告，避免同时出现良好与警告。
+        self._set_badge(rep.level)
+        self.card_status.set_value(rep.level_text, color)
         self.verdict_bar.setStyleSheet(f"background:{color}; border-radius:1px;")
         self.lbl_verdict_tag.setText(f"健康结论 · {rep.level_text}")
         self.lbl_verdict_tag.setStyleSheet(f"color:{color}; font-size:12px; font-weight:600;")
         self.lbl_verdict_headline.setText(rep.headline)
         self.lbl_verdict_headline.setStyleSheet(
-            f"font-size:15px; font-weight:600; color:{color};"
+            f"font-size:15px; font-weight:600; color:{theme.TEXT};"
         )
         self.lbl_verdict_action.setText(rep.action)
 
@@ -1610,9 +1926,14 @@ class MainWindow(QMainWindow):
                 )
         else:
             chunks.append(section("判断依据"))
+            # 无记录或数据不足时不能沿用正常报告的说明。
+            empty_basis = (
+                "本次检测的所有已读取关键指标都在正常范围内，没有需要单独说明的项目。"
+                if rep.level == "ok" else "尚无足够的健康判断依据，请先完成有效检测。"
+            )
             chunks.append(
                 f'<div style="color:{theme.TEXT_MUTED}; font-size:12px;">'
-                "本次检测的所有关键指标都在正常范围内，没有需要单独说明的项目。</div>"
+                f"{empty_basis}</div>"
             )
 
         if rep.trends:
@@ -1640,7 +1961,7 @@ class MainWindow(QMainWindow):
             )
 
         html = (
-            f'<div style="font-family:\'Microsoft YaHei UI\',sans-serif; color:{theme.TEXT};">'
+            f'<div style="font-family:\'Microsoft YaHei UI\',sans-serif; font-size:14px; color:{theme.TEXT};">'
             + "".join(chunks)
             + "</div>"
         )
@@ -1675,8 +1996,9 @@ class MainWindow(QMainWindow):
         self._redraw_trend()
 
     def _fill_snapshot_combo(self, key: str) -> None:
-        ids = self.store.list_snapshots(key)
-        previous = self.snapshot_combo.currentData()
+        # 与顶部检测记录保持同一时间范围，避免只有原始数据切到了另一份快照。
+        ids = [self.health_snapshot_combo.itemData(i) for i in range(self.health_snapshot_combo.count())]
+        previous = self.health_snapshot_combo.currentData()
         self.snapshot_combo.blockSignals(True)
         self.snapshot_combo.clear()
         for snapshot_id in ids:
@@ -1691,6 +2013,12 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     def _redraw_trend(self) -> None:
         self.plot.clear()
+        self.plot.hide()
+        self.trend_empty.show()
+        self.trend_empty.setText(
+            f'<p style="font-size:17px; font-weight:600; color:{theme.TEXT_MUTED};">暂无趋势数据</p>'
+            f'<p style="font-size:13px; color:{theme.TEXT_FAINT};">积累至少两次有效检测后，可查看指标变化趋势。</p>'
+        )
         self._second_view.clear()
         self.plot.getAxis("right").hide()
         self.trend_legend.setText("")
@@ -1700,11 +2028,18 @@ class MainWindow(QMainWindow):
             return
 
         history = self.store.history(self.current_key)
+        if self._view_snapshot_id:
+            for index, row in enumerate(history):
+                if str(row.get("snapshot_id")) == self._view_snapshot_id:
+                    history = history[:index + 1]
+                    break
         points = _points_for(history, key)
         if len(points) < 2:
-            self.trend_hint.setText("至少需要 2 次检测才能画出趋势")
+            self.trend_hint.setText(f"当前 {len(points)} 个数据点")
             return
 
+        self.trend_empty.hide()
+        self.plot.show()
         self.plot.plot(
             [p[0] for p in points],
             [p[1] for p in points],

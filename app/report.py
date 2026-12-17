@@ -15,8 +15,8 @@ from typing import Any
 
 from . import normalize
 
-LEVEL_ORDER = {"ok": 0, "info": 1, "warn": 2, "crit": 3}
-LEVEL_TEXT = {"ok": "良好", "info": "提示", "warn": "注意", "crit": "警告"}
+LEVEL_ORDER = {"unknown": -1, "ok": 0, "info": 1, "warn": 2, "crit": 3}
+LEVEL_TEXT = {"unknown": "无法判断", "ok": "良好", "info": "提示", "warn": "注意", "crit": "警告"}
 
 # 坏道类：一旦出现就是"盘面/闪存已经在损失可用容量"
 BAD_SECTOR_KEYS = {
@@ -43,6 +43,8 @@ TEMPERATURE_WARN = 55
 LIFE_USED_INFO = 80
 LIFE_USED_WARN = 90
 SPARE_WARN = 10
+# 最近一个月发生过的增长告警继续保留，连续点几次检测不能证明异常已经恢复。
+RECENT_WARNING_DAYS = 30
 
 
 @dataclass
@@ -93,6 +95,7 @@ class Report:
     def html(self) -> str:
         """独立 HTML 版：方便存档、打印或发给别人看。"""
         colors = {
+            "unknown": ("#6b7280", "#f1f3f5"),
             "ok": ("#16803c", "#e8f6ee"),
             "info": ("#2563eb", "#eef3ff"),
             "warn": ("#b45309", "#fdf3e3"),
@@ -227,6 +230,69 @@ def _span_text(history: list[dict[str, Any]]) -> str:
     return f"{days:.0f} 天"
 
 
+def assessment_gaps(current: dict[str, Any], raw: dict[str, Any] | None) -> list[str]:
+    """检查判断健康所需的数据，缺失值不能被当作正常的零值。"""
+    if raw is None:
+        return ["原始 SMART 数据缺失，无法核实本次数据完整性。"]
+    support = raw.get("smart_support") or {}
+    if support.get("available") is False:
+        return ["设备未提供 SMART 支持，无法完成健康判断。"]
+    if support.get("enabled") is False:
+        return ["设备的 SMART 未启用，无法完成健康判断。"]
+    gaps: list[str] = []
+    has_ata = bool((raw.get("ata_smart_attributes") or {}).get("table"))
+    has_nvme = bool(raw.get("nvme_smart_health_information_log"))
+    if not has_ata and not has_nvme:
+        gaps.append("没有读取到有效的 ATA 属性表或 NVMe 健康日志。")
+    passed = (raw.get("smart_status") or {}).get("passed")
+    if not isinstance(passed, bool) and _num(current, "critical_warning") is None:
+        gaps.append("没有读取到固件健康状态或 NVMe 严重告警标志。")
+    health_keys = (*BAD_SECTOR_KEYS, "critical_warning", "life_used", "ssd_life_left")
+    if not any(_num(current, key) is not None for key in health_keys):
+        gaps.append("缺少介质错误、坏道或寿命等关键健康指标。")
+    return gaps
+
+
+def collection_notes(current: dict[str, Any], raw: dict[str, Any] | None) -> list[str]:
+    """从当次快照恢复读取限制提示，切盘、重启和查看历史时均能正确展示。"""
+    notes = assessment_gaps(current, raw)
+    rc = int(_num(current, "exit_status") or 0)
+    if rc & 0x04:
+        notes.append("部分 SMART 命令失败；可能涉及权限、设备支持或数据校验，结果仅覆盖成功读取的项目。")
+    if raw and "ata_smart_attributes" in raw:
+        has_error_log = any(key in raw for key in ("ata_smart_error_log", "ata_smart_extended_error_log"))
+        has_selftest_log = any(key in raw for key in ("ata_smart_self_test_log", "ata_smart_selftest_log"))
+        if not has_error_log or not has_selftest_log:
+            notes.append("错误日志或自检日志未完整读取；可用管理员权限重新检测，设备本身也可能不支持这些日志。")
+    return notes
+
+
+def _last_increase(history: list[dict[str, Any]], key: str) -> dict[str, Any] | None:
+    """寻找最近一次真实增长；跳过缺失值，计数下降也不抹掉已发生的异常。"""
+    previous = None
+    changed = None
+    for row in history:
+        value = _num(row, key)
+        if value is None:
+            continue
+        if previous is not None:
+            if value > previous:
+                changed = row
+        previous = value
+    return changed
+
+
+def _recent_increase(current: dict[str, Any], changed: dict[str, Any] | None) -> bool:
+    """按被查看快照的时间计算观察期，查看旧记录时不受今天日期影响。"""
+    if changed is None:
+        return False
+    try:
+        age = datetime.fromisoformat(str(current.get("timestamp"))) - datetime.fromisoformat(str(changed.get("timestamp")))
+        return 0 <= age.total_seconds() <= RECENT_WARNING_DAYS * 86400
+    except (ValueError, TypeError):
+        return True
+
+
 # ---------------------------------------------------------------------- #
 # 主入口
 # ---------------------------------------------------------------------- #
@@ -239,7 +305,7 @@ def build(
     """history 按时间升序，最后一条为本次。"""
     if not history:
         return Report(
-            level="info",
+            level="unknown",
             headline="这块硬盘还没有任何检测记录。",
             action="点击【立即检测】保存第一份快照，之后这里会自动给出可读的健康结论。",
             advice=["先做一次检测，攒到 2 次以上才能看趋势。"],
@@ -256,13 +322,56 @@ def build(
 
     # 1) 固件自己的判定最优先 ------------------------------------------------
     severity = str(current.get("severity") or "")
-    if severity == "error":
+    if severity == "error" or (raw is not None and (raw.get("smart_status") or {}).get("passed") is False):
         add(
             "硬盘自检结果",
             "失败",
             "这是硬盘固件自己给出的结论，说明它认为自身已不可靠，优先级高于任何单项指标。",
             "crit",
         )
+    elif severity == "warning":
+        add("固件健康提示", "存在异常", "采集结果报告了属性阈值异常，需要结合下方指标复查。", "warn")
+    # 退出码分别表示当前阈值异常、历史阈值异常、错误日志和自检失败，不能漏掉。
+    rc = int(_num(current, "exit_status") or 0)
+    if rc & 0x10:
+        add("当前属性阈值", "达到预失效阈值", "至少一项预失效属性当前已达到厂商阈值。", "crit")
+    if rc & 0x20:
+        add("历史属性阈值", "曾达到阈值", "存在历史阈值异常，应结合后续记录持续观察。", "info")
+    if rc & 0x40:
+        add("设备错误日志", "存在历史错误记录", "日志有记录不等于当前介质已损坏，需结合错误类型和新增情况判断。", "info")
+    if rc & 0x80:
+        add("硬盘自检日志", "存在未被后续成功长自检覆盖的失败记录", "需要关注硬盘内部自检失败，当前操作仅读取这些记录，不会启动自检。", "warn")
+    if raw:
+        # 直接分析日志内容，兼容旧快照没有保留相应退出位的情况。
+        error_log = raw.get("ata_smart_error_log") or {}
+        error_count = max((_num(error_log.get(kind), "count") or 0 for kind in ("summary", "extended")), default=0)
+        logged_errors = _num(current, "num_err_log_entries") or 0
+        previous_errors = _num(previous, "num_err_log_entries")
+        if (error_count or logged_errors) and not rc & 0x40:
+            add("设备错误日志", f"累计 {int(max(error_count, logged_errors))} 条", "包含历史命令和传输错误，日志条数不能直接当作坏道数。", "info")
+        if previous_errors is not None and logged_errors > previous_errors:
+            add("设备错误日志变化", f"本次新增 {int(logged_errors - previous_errors)} 条", "请结合日志中的错误类型判断原因，单凭新增条数不能认定介质已损坏。", "info")
+
+        selftest_log = raw.get("ata_smart_self_test_log") or raw.get("ata_smart_selftest_log") or {}
+        active_failures = 0
+        outdated_failures = 0
+        for kind in ("standard", "extended"):
+            section = selftest_log.get(kind) or {}
+            total = _num(section, "error_count_total")
+            outdated = _num(section, "error_count_outdated") or 0
+            if total is not None:
+                active_failures = max(active_failures, total - outdated)
+                outdated_failures = max(outdated_failures, outdated)
+            elif section.get("table"):
+                # 摘要缺失时只采用最新一条的明确失败，不把中断或仍在执行当作失败。
+                latest_status = section["table"][0].get("status") or {}
+                if latest_status.get("passed") is False:
+                    active_failures = max(active_failures, 1)
+        last_test = ((raw.get("ata_smart_data") or {}).get("self_test") or {}).get("status") or {}
+        if (active_failures or last_test.get("passed") is False) and not rc & 0x80:
+            add("硬盘自检日志", "存在自检失败", "设备内部自检有失败记录，需要结合错误类型与后续检测继续关注。", "warn")
+        elif outdated_failures and not active_failures and not rc & 0x80:
+            add("历史自检失败", "已被后续成功长自检覆盖", "历史失败仍保留供追溯，当前没有据此判为正在失败。", "info")
     warning = _num(current, "critical_warning")
     if warning:
         add(
@@ -276,7 +385,13 @@ def build(
     # 2a. 决定性指标：非零即代表"有数据现在可能读不出来"
     for key in SEVERE_BAD_KEYS:
         value = _num(current, key)
-        if value is None or value <= 0:
+        if value is None:
+            # 本次漏读不能消除上次异常，保留最近一次已知的风险并说明无法复核。
+            last_known = next((v for row in reversed(history[:-1]) if (v := _num(row, key)) is not None), None)
+            if last_known is not None and last_known > 0:
+                add(BAD_SECTOR_KEYS[key], "本次未读取，历史异常待复核", "最近一次已知计数非零，本次缺失该项，不能视为异常消失。", "crit")
+            continue
+        if value <= 0:
             continue
         first_row = _first_nonzero(history, key)
         since = f"，最早出现在 {_nice_date(first_row)} 的检测" if first_row else ""
@@ -288,48 +403,59 @@ def build(
             "crit",
         )
 
-    # 2b. 累计型计数：只在"确实变多了"时报警，绝对值不作为判据
+    # 2b. 累计型计数：增长后的观察期内保留告警，避免短时间复测把异常抹掉。
     for key in CUMULATIVE_KEYS:
         value = _num(current, key)
-        if value is None or value <= 0:
+        changed = _last_increase(history, key)
+        if value is None:
+            if _recent_increase(current, changed):
+                add(
+                    BAD_SECTOR_KEYS.get(key) or normalize.label_of(key), "本次未读取，近期增长待复核",
+                    f"最近增长于 {_when(changed)}，本次缺少该项，继续保留观察提示。",
+                    "crit" if key in ("reallocated_sectors", "runtime_bad_block") else "warn",
+                )
+            continue
+        if value <= 0 and changed is None:
             continue
         label = BAD_SECTOR_KEYS.get(key) or normalize.label_of(key)
         prev_value = _num(previous, key)
         first_row = _first_nonzero(history, key)
         since = f"，最早出现在 {_nice_date(first_row)} 的检测" if first_row else ""
 
-        if prev_value is not None and value > prev_value:
+        if _recent_increase(current, changed):
             severe = key in ("reallocated_sectors", "runtime_bad_block")
+            # 最近一次快照未增长时，仍明确告诉用户该异常正在观察期内。
+            change_text = "本次新增" if changed is current else "近期新增，本次未继续增长"
             add(
                 label,
-                f"{_fmt(key, value)}（上次 {_fmt(key, prev_value)}）",
-                f"该计数比上次检测又增加了{since}。持续增长说明介质在继续损耗，"
-                "不是一次偶发读取失败。",
+                f"{_fmt(key, value)}（{change_text}）",
+                f"最近一次增长记录于 {_when(changed)}{since}。"
+                f"保留 {RECENT_WARNING_DAYS} 天观察提示，连续复测不增长不代表异常已经恢复。",
                 "crit" if severe else "warn",
             )
-        elif key == "reallocated_sectors":
+        elif changed or key in ("reallocated_sectors", "runtime_bad_block"):
             # 重映射扇区是最被广泛认可的坏道信号，即使已稳定也值得备注一句
             add(
                 label,
                 _fmt(key, value),
-                f"硬盘曾经用备用扇区顶替过坏道{since}，目前数量没有继续增加。"
-                "容量和性能通常不受影响，但这块盘已经不算「新盘」，需要定期盯着。",
+                f"存在历史计数{since}，近期没有观察到增长；历史异常仍需定期关注。",
                 "info",
             )
-        # 其余累计型计数（新增坏块 / ECC）绝对值语义由厂商定义，
-        # 没有增长就不下结论，避免把固件累计值误读成坏块。 
+        if prev_value is not None and value < prev_value:
+            add(label + "计数变化", "计数下降", "计数可能发生重置或读取语义改变，不能直接作为健康恢复的依据。", "info")
+        # 新增坏块 / ECC 的绝对值语义由厂商定义，没有增长历史时不据此报警。
 
     # 3) 接口类：是线的问题，不是盘的问题 -----------------------------------
     crc = _num(current, "crc_errors")
     if crc is not None and crc > 0:
         first_row = _first_nonzero(history, "crc_errors")
-        prev_crc = _num(previous, "crc_errors")
         since = f"，最早出现在 {_nice_date(first_row)} 的检测" if first_row else ""
-        if prev_crc is not None and crc > prev_crc:
+        crc_changed = _last_increase(history, "crc_errors")
+        if _recent_increase(current, crc_changed):
             add(
                 "接口 CRC 错误",
-                f"{_fmt('crc_errors', crc)}（本次新增 {_fmt('crc_errors', crc - prev_crc)}）",
-                f"数据传输过程中出现校验失败并重传{since}。这类错误多数来自 SATA 线缆老化、"
+                f"{_fmt('crc_errors', crc)}（最近增长于 {_when(crc_changed)}）",
+                f"存在近期新增的传输校验错误{since}，观察期内继续保留提示。这类错误多数来自 SATA 线缆老化、"
                 "接口氧化或供电不稳，通常换根数据线就能解决，不代表硬盘要坏。",
                 "warn",
             )
@@ -390,7 +516,12 @@ def build(
             )
 
     # 6) 结论 -------------------------------------------------------------
+    gaps = assessment_gaps(current, raw)
+    for note in collection_notes(current, raw):
+        add("读取范围", "数据受限", note, "info")
     level = max(levels, key=lambda item: LEVEL_ORDER.get(item, 0)) if levels else "ok"
+    if gaps and level not in ("warn", "crit"):
+        level = "unknown"
     headline, action = _verdict(level, is_ssd=is_ssd)
 
     report = Report(level=level, headline=headline, action=action, basis=basis)
@@ -401,6 +532,11 @@ def build(
 
 
 def _verdict(level: str, is_ssd: bool | None = None) -> tuple[str, str]:
+    if level == "unknown":
+        return (
+            "有效健康数据不足，暂时无法判断这块硬盘是否健康。",
+            "查看读取范围提示，检查连接、设备支持和权限后重新检测。",
+        )
     if level == "crit":
         return (
             "这块硬盘已经出现数据损坏风险，不建议继续存放唯一副本。",
@@ -413,8 +549,8 @@ def _verdict(level: str, is_ssd: bool | None = None) -> tuple[str, str]:
         )
     if level == "info":
         return (
-            "这块硬盘整体健康，只有少量提示信息，不影响使用。",
-            "无需处理，保持现在的备份习惯即可。",
+            "本次检测有需要关注的提示，请结合下方依据和历史变化判断。",
+            "关注历史异常及读取限制，按具体提示处理并定期复检。",
         )
     return (
         "这块硬盘目前没有发现任何影响数据安全的迹象。",
@@ -455,10 +591,11 @@ def _trend_lines(
     # 坏道类计数
     bad_keys = [k for k in BAD_SECTOR_KEYS if any((_num(r, k) or 0) > 0 for r in history)]
     if not bad_keys:
-        out.append("所有记录里，重映射 / 待映射 / 不可校正扇区都保持为 0，没有发现坏道增长的迹象。")
+        # 没有上报某项指标与明确读取到零不同，趋势说明不能把缺失值解释为正常。
+        out.append("已读取的坏道相关指标中没有发现非零记录；设备未提供的指标不作正常判断。")
     else:
         for key in bad_keys:
-            values = [_num(r, key) or 0 for r in history]
+            values = [value for r in history if (value := _num(r, key)) is not None]
             first_row = _first_nonzero(history, key)
             first_text = (
                 f"自 {_nice_date(first_row)} 首次出现以来"
@@ -470,7 +607,7 @@ def _trend_lines(
                 out.append(f"{label}{first_text}一直是 {int(values[-1])}，没有再增加。")
             else:
                 out.append(
-                    f"{label}{first_text}从 {int(values[0])} 增加到 {int(values[-1])}，仍在恶化。"
+                    f"{label}在记录范围内从 {int(values[0])} 变化为 {int(values[-1])}，请结合最近增长记录判断。"
                 )
 
     # 通电时间
@@ -506,7 +643,9 @@ def _advice(level: str, basis: list[Basis]) -> list[str]:
     labels = {b.label for b in basis}
     out: list[str] = []
 
-    if level == "crit":
+    if level == "unknown":
+        out.append("先确认能否读取有效的 SMART 健康数据；数据缺失不能当作硬盘正常。")
+    elif level == "crit":
         out.append("立刻在另一块硬盘上保留一份完整备份，备份完成前不要动这块盘上的数据。")
         out.append("对重要文件做一次抽查：打开照片、文档确认能正常读取，而不只是看文件是否存在。")
         out.append("继续每次开机后检测一次，若坏道或不可校正扇区仍在增加，尽快更换硬盘。")
@@ -530,6 +669,8 @@ def _meta(history: list[dict[str, Any]], raw: dict[str, Any] | None, model: str)
     if model:
         parts.append(f"对象：{model}")
     parts.append(f"基于 {len(history)} 次 SMART 快照")
+    if history:
+        parts.append(f"本次检测时间：{_when(history[-1])}")
     if len(history) >= 2:
         span = _span_text(history)
         if span:

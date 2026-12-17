@@ -94,7 +94,10 @@ class Store:
         serial = device.serial.strip()
         for key, entry in self.disks().items():
             if serial:
-                if entry.get("serial") == serial:
+                if (
+                    str(entry.get("serial") or "").strip().upper() == serial.upper()
+                    and (not device.model or not entry.get("model") or entry["model"] == device.model)
+                ):
                     return key
             elif (
                 entry.get("model") == device.model
@@ -198,7 +201,8 @@ class Store:
             ).hexdigest()[:6]
             base = f"{_safe_name(device.model) or 'UNKNOWN'}-{device.capacity_bytes // 1_000_000_000}G-{digest}"
 
-        key = base
+        # 沿用已存在的身份匹配结果，换接口或序列号大小写变化不另建一份历史。
+        key = self.find_key(device) or base
         existing = disks.get(key)
         if existing and self._is_conflict(existing, device):
             # 同一个序列号对应不同型号/容量：多是 USB 桥接器给出固定假序列号

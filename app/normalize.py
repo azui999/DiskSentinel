@@ -177,6 +177,16 @@ def _from_ata(raw: dict[str, Any], out: dict[str, Any]) -> None:
         out[key] = value
 
 
+    # ATA 与 NVMe 共用错误日志条目指标，便于保存历史并比较是否新增。
+    error_log = raw.get("ata_smart_error_log") or {}
+    counts = [
+        count for kind in ("summary", "extended")
+        if (count := _num((error_log.get(kind) or {}).get("count"))) is not None
+    ]
+    if counts:
+        out["num_err_log_entries"] = max(counts)
+
+
 def _from_nvme(raw: dict[str, Any], out: dict[str, Any]) -> None:
     log = raw.get("nvme_smart_health_information_log") or {}
     mapping = {

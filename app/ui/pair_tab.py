@@ -11,7 +11,6 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
-    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -30,7 +29,7 @@ from ..pairing import CompareResult, Pair, PairStore
 from ..verify import VerifyResult
 from . import theme
 from .changes_dialog import ChangesDialog
-from .common import CountCard, TaskWorker, fmt_size as _fmt_size
+from .common import CountCard, StyledComboBox, TaskWorker, fmt_size as _fmt_size
 from .diff_trees import DiffTrees
 
 
@@ -153,7 +152,7 @@ class PairTab(QWidget):
         title = QLabel("冷备对")
         title.setObjectName("SectionTitle")
         top.addWidget(title)
-        self.pair_combo = QComboBox()
+        self.pair_combo = StyledComboBox()
         self.pair_combo.setMinimumWidth(170)
         self.pair_combo.currentIndexChanged.connect(self._on_pair_selected)
         top.addWidget(self.pair_combo, 1)

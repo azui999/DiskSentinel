@@ -2,57 +2,51 @@
 setlocal
 cd /d "%~dp0"
 
-rem è®°å½•å¹¶åˆ‡æ¢æŽ§åˆ¶å°ä»£ç é¡µï¼šæœ¬æ–‡ä»¶æ˜¯ UTF-8 æ—  BOMï¼Œä¸­æ–‡ç³»ç»Ÿ cmd é»˜è®¤ 936(GBK) ä¼šä¹±ç 
-for /f "tokens=2 delims=:. " %%a in ('chcp') do set "_OLDCP=%%a"
-chcp 65001 >nul
+rem ±¾½Å±¾Ê¹ÓÃ GBK ±àÂëºÍ CRLF »»ÐÐ£¬¼æÈÝ Windows ÖÐÎÄÃüÁîÐÐ¡£
 
 set "PYEXE=%~dp0.venv\Scripts\python.exe"
-rem å›½å†…é•œåƒåŠ é€Ÿé¦–æ¬¡å®‰è£…ï¼ˆå®žæµ‹åŽä¸ºäº‘æœ€å¿«ï¼Œæ¸…åŽ 403ã€é˜¿é‡Œé™é€Ÿä¸¥é‡ï¼‰ï¼›
-rem å¦‚éœ€æ¢æºæˆ–èµ°ä»£ç†ï¼Œå¯è®¾ç½®çŽ¯å¢ƒå˜é‡ DISKSENTINEL_PIP_INDEX
+rem ¹úÄÚ¾µÏñ¼ÓËÙÊ×´Î°²×°£¨Êµ²â»ªÎªÔÆ×î¿ì£¬Çå»ª 403¡¢°¢ÀïÏÞËÙÑÏÖØ£©£»
+rem ÈçÐè»»Ô´»ò×ß´úÀí£¬¿ÉÉèÖÃ»·¾³±äÁ¿ DISKSENTINEL_PIP_INDEX
 set "PIPMIRROR=https://repo.huaweicloud.com/repository/pypi/simple/"
 if defined DISKSENTINEL_PIP_INDEX set "PIPMIRROR=%DISKSENTINEL_PIP_INDEX%"
 
-rem å…³é”®ï¼š.venv å­˜åœ¨ != ä¾èµ–è£…å¥½äº†ï¼ˆpip è¢«ä¸­æ–­è¿‡ä¼šç•™ä¸‹ç©ºå£³ï¼‰ï¼Œå…ˆè‡ªæ£€å†å†³å®šæ˜¯å¦åˆå§‹åŒ–
+rem ¹Ø¼ü£º.venv ´æÔÚ != ÒÀÀµ×°ºÃÁË£¨pip ±»ÖÐ¶Ï¹ý»áÁôÏÂ¿Õ¿Ç£©£¬ÏÈ×Ô¼ìÔÙ¾ö¶¨ÊÇ·ñ³õÊ¼»¯
 call :check_deps
 if errorlevel 1 (
-    echo [DiskSentinel] é¦–æ¬¡è¿è¡Œæˆ–ä¾èµ–ä¸å®Œæ•´ï¼Œæ­£åœ¨åˆå§‹åŒ–çŽ¯å¢ƒï¼Œè¯·ç¨å€™...
+    echo [DiskSentinel] Ê×´ÎÔËÐÐ»òÒÀÀµ²»ÍêÕû£¬ÕýÔÚ³õÊ¼»¯»·¾³£¬ÇëÉÔºò...
     call :make_venv
     if errorlevel 1 (
         echo.
-        echo åˆ›å»ºå¤±è´¥ï¼šæœ¬æœºæ²¡æœ‰å¯ç”¨çš„ Python 3.12 æˆ–æ›´é«˜ç‰ˆæœ¬ã€‚
-        echo è¯·å…ˆå®‰è£… Pythonï¼šhttps://www.python.org/downloads/
-        echo å®‰è£…æ—¶å‹¾é€‰ "Add python.exe to PATH"ï¼Œç„¶åŽé‡æ–°åŒå‡»æœ¬æ–‡ä»¶ã€‚
-        chcp %_OLDCP% >nul
+        echo ´´½¨Ê§°Ü£º±¾»úÃ»ÓÐ¿ÉÓÃµÄ Python 3.12 »ò¸ü¸ß°æ±¾¡£
+        echo ÇëÏÈ°²×° Python£ºhttps://www.python.org/downloads/
+        echo °²×°Ê±¹´Ñ¡ "Add python.exe to PATH"£¬È»ºóÖØÐÂË«»÷±¾ÎÄ¼þ¡£
         pause
         exit /b 1
     )
-    echo [DiskSentinel] æ­£åœ¨å®‰è£…ä¾èµ– PySide6 / pyqtgraphï¼Œé¦–æ¬¡éœ€è¦å‡ åˆ†é’Ÿ...
+    echo [DiskSentinel] ÕýÔÚ°²×°ÒÀÀµ PySide6 / pyqtgraph£¬Ê×´ÎÐèÒª¼¸·ÖÖÓ...
     "%PYEXE%" -m pip install -r requirements.txt -i "%PIPMIRROR%" --disable-pip-version-check
     if errorlevel 1 (
         echo.
-        echo ä¾èµ–å®‰è£…å¤±è´¥ï¼Œè¯·æ£€æŸ¥ç½‘ç»œåŽé‡æ–°åŒå‡»æœ¬æ–‡ä»¶ã€‚
-        echo å¦‚éœ€æ›´æ¢æºï¼Œå…ˆè®¾ç½®çŽ¯å¢ƒå˜é‡ DISKSENTINEL_PIP_INDEX å†é‡è¯•ã€‚
-        chcp %_OLDCP% >nul
+        echo ÒÀÀµ°²×°Ê§°Ü£¬Çë¼ì²éÍøÂçºóÖØÐÂË«»÷±¾ÎÄ¼þ¡£
+        echo ÈçÐè¸ü»»Ô´£¬ÏÈÉèÖÃ»·¾³±äÁ¿ DISKSENTINEL_PIP_INDEX ÔÙÖØÊÔ¡£
         pause
         exit /b 1
     )
     call :check_deps
     if errorlevel 1 (
         echo.
-        echo ä¾èµ–å®‰è£…åŽä»æ— æ³•å¯¼å…¥ï¼Œè¯·æŠŠä¸Šæ–¹çš„ pip è¾“å‡ºåé¦ˆç»™å¼€å‘è€…ã€‚
-        chcp %_OLDCP% >nul
+        echo ÒÀÀµ°²×°ºóÈÔÎÞ·¨µ¼Èë£¬Çë°ÑÉÏ·½µÄ pip Êä³ö·´À¡¸ø¿ª·¢Õß¡£
         pause
         exit /b 1
     )
-    echo [DiskSentinel] ä¾èµ–å°±ç»ªï¼Œæ­£åœ¨å¯åŠ¨...
+    echo [DiskSentinel] ÒÀÀµ¾ÍÐ÷£¬ÕýÔÚÆô¶¯...
 )
 
-rem ä¼˜å…ˆ pythonwï¼ˆæ— æŽ§åˆ¶å°çª—å£ï¼‰ã€‚å¼‚å¸¸éƒ½ä¼šå†™å…¥ data\logs\error.log å¹¶å¼¹çª—æç¤ºï¼Œ
-rem æ‰€ä»¥ä¸éœ€è¦ä¿ç•™é»‘è‰²æŽ§åˆ¶å°ï¼›cmd æ¡†ä¸€é—ªè€Œè¿‡æ˜¯æ­£å¸¸çš„ã€‚
+rem ÓÅÏÈ pythonw£¨ÎÞ¿ØÖÆÌ¨´°¿Ú£©¡£Òì³£¶¼»áÐ´Èë data\logs\error.log ²¢µ¯´°ÌáÊ¾£¬
+rem ËùÒÔ²»ÐèÒª±£ÁôºÚÉ«¿ØÖÆÌ¨£»cmd ¿òÒ»ÉÁ¶ø¹ýÊÇÕý³£µÄ¡£
 set "GUIEXE=%~dp0.venv\Scripts\pythonw.exe"
 if not exist "%GUIEXE%" set "GUIEXE=%PYEXE%"
 start "" "%GUIEXE%" main.py
-chcp %_OLDCP% >nul
 endlocal
 exit /b 0
 
@@ -62,9 +56,9 @@ if not exist "%PYEXE%" exit /b 1
 exit /b %errorlevel%
 
 :make_venv
-rem ä¾æ¬¡å°è¯•ï¼šæ ‡å‡† py launcher(-3) â†’ ä¸å¸¦ç‰ˆæœ¬çš„ py(uv ç­‰è‡ªå®šä¹‰æ³¨å†Œ) â†’ py -3.12 â†’ PATH é‡Œçš„ python
-rem æ¯ä¸ªå€™é€‰å…ˆæ ¡éªŒç‰ˆæœ¬ >= 3.12ï¼Œé¿å…ç”¨ä½Žç‰ˆæœ¬ Python å»ºå‡ºè·‘ä¸åŠ¨çš„è™šæ‹ŸçŽ¯å¢ƒã€‚
-rem æ³¨æ„ï¼špython -3 -m venv æ˜¯é”™çš„ï¼Œpython.exe æ²¡æœ‰ -3 é€‰é¡¹ã€‚
+rem ÒÀ´Î³¢ÊÔ£º±ê×¼ py launcher(-3) ¡ú ²»´ø°æ±¾µÄ py(uv µÈ×Ô¶¨Òå×¢²á) ¡ú py -3.12 ¡ú PATH ÀïµÄ python
+rem Ã¿¸öºòÑ¡ÏÈÐ£Ñé°æ±¾ >= 3.12£¬±ÜÃâÓÃµÍ°æ±¾ Python ½¨³öÅÜ²»¶¯µÄÐéÄâ»·¾³¡£
+rem ×¢Òâ£ºpython -3 -m venv ÊÇ´íµÄ£¬python.exe Ã»ÓÐ -3 Ñ¡Ïî¡£
 for %%C in ("py -3" "py" "py -3.12" "python") do (
     %%~C -c "import sys;sys.exit(0 if sys.version_info>=(3,12) else 1)" >nul 2>&1
     if not errorlevel 1 (

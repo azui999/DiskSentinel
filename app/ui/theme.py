@@ -66,6 +66,11 @@ def _branch_arrow_assets() -> tuple[str, str]:
 
 
 _ARROW_CLOSED, _ARROW_OPEN = _branch_arrow_assets()
+# 下拉框复用已有的下向 SVG，避免边框自绘后仍混入平台默认箭头。
+_COMBO_ARROW_RULE = (
+    f'QComboBox::down-arrow {{ image: url("{_ARROW_OPEN}"); width: 10px; height: 10px; }}'
+    if _ARROW_OPEN else ""
+)
 _BRANCH_RULES = (
     f'QTreeWidget::branch:closed:has-children {{ image: url("{_ARROW_CLOSED}"); }}\n'
     f'QTreeWidget::branch:open:has-children {{ image: url("{_ARROW_OPEN}"); }}'
@@ -105,7 +110,7 @@ QLabel#DiskTitle {{
 }}
 QLabel#DiskSub {{
     color: {TEXT_MUTED};
-    font-size: 11px;
+    font-size: 12px;
 }}
 QLabel#CardTitle {{
     color: {TEXT_MUTED};
@@ -121,6 +126,16 @@ QFrame#Card {{
     border-radius: 10px;
 }}
 QFrame#Panel {{
+    background: {CARD};
+    border: 1px solid {BORDER};
+    border-radius: 10px;
+}}
+QFrame#RecordBar {{
+    background: {CARD};
+    border: 1px solid {BORDER};
+    border-radius: 10px;
+}}
+QWidget#HealthContent {{
     background: {CARD};
     border: 1px solid {BORDER};
     border-radius: 10px;
@@ -162,26 +177,37 @@ QPushButton:hover {{
 QPushButton:focus {{
     border-color: {ACCENT};
 }}
-/* 顶栏连体分段开关：左键右圆角、右键左圆角，中间不画分隔线 */
+/* 顶栏分段开关：共同浅底，选中项使用独立圆角，不依赖浏览器的多值圆角写法 */
+QFrame#ModeSwitcher {{
+    background: #e9edf3;
+    border: 1px solid {BORDER};
+    border-radius: 10px;
+}}
 QPushButton#ModeFirst, QPushButton#ModeSecond {{
-    padding: 7px 24px;
-    font-weight: 500;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    min-height: 28px;
+    padding: 1px 20px;
+    color: {TEXT_MUTED};
+    font-weight: 600;
 }}
-QPushButton#ModeFirst {{
-    border-radius: 8px 0 0 8px;
-    border-right: none;
-}}
-QPushButton#ModeSecond {{
-    border-radius: 0 8px 8px 0;
+QPushButton#ModeFirst:hover, QPushButton#ModeSecond:hover {{
+    background: {CARD};
+    color: {ACCENT};
 }}
 QPushButton#ModeFirst:checked, QPushButton#ModeSecond:checked {{
     background: {ACCENT};
     border: 1px solid {ACCENT};
     color: #ffffff;
-    font-weight: 600;
 }}
-QPushButton#ModeFirst:checked {{
-    border-right: none;
+QPushButton#ModeFirst:checked:hover, QPushButton#ModeSecond:checked:hover {{
+    background: {ACCENT_DARK};
+    border-color: {ACCENT_DARK};
+    color: #ffffff;
+}}
+QPushButton#ModeFirst:focus, QPushButton#ModeSecond:focus {{
+    border-color: {ACCENT_DARK};
 }}
 QPushButton:pressed {{
     background: {ACCENT_SOFT};
@@ -265,6 +291,11 @@ QTabWidget::pane {{
     background: {CARD};
     top: -1px;
 }}
+QTabWidget#HealthTabs::pane {{
+    border: none;
+    background: transparent;
+    top: 0px;
+}}
 QTabBar::tab {{
     background: transparent;
     padding: 8px 18px;
@@ -333,22 +364,70 @@ QPlainTextEdit, QTextBrowser {{
     border: none;
     selection-background-color: {ACCENT_SOFT};
 }}
+QPlainTextEdit#RawData {{
+    font-family: "Consolas", "Courier New", monospace;
+    font-size: 12px;
+    color: #334155;
+    background: #f8fafc;
+    border: 1px solid {BORDER};
+    border-radius: 6px;
+    padding: 8px;
+}}
 QComboBox {{
     background: {CARD};
     border: 1px solid {BORDER_STRONG};
     border-radius: 7px;
-    padding: 5px 12px;
+    padding: 6px 34px 6px 12px;
     min-width: 140px;
+    min-height: 18px;
+    color: {TEXT};
+    selection-background-color: {ACCENT_SOFT};
+    selection-color: {TEXT};
 }}
-QComboBox:hover {{
+QComboBox:hover, QComboBox:focus, QComboBox:on {{
     border-color: {ACCENT};
 }}
-QComboBox QAbstractItemView {{
+QComboBox:disabled {{
+    background: #f2f3f5;
+    border-color: {BORDER};
+    color: {TEXT_FAINT};
+}}
+QComboBox::drop-down {{
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 28px;
+    background: transparent;
+    border: none;
+    border-top-right-radius: 7px;
+    border-bottom-right-radius: 7px;
+}}
+{_COMBO_ARROW_RULE}
+QWidget#ComboPopupWindow {{
     background: {CARD};
-    border: 1px solid {BORDER};
-    border-radius: 7px;
+    border: 1px solid {BORDER_STRONG};
+    border-radius: 0px;
+}}
+QListView#ComboPopup {{
+    background: {CARD};
+    color: {TEXT};
+    border: none;
+    padding: 4px;
     selection-background-color: {ACCENT_SOFT};
+    selection-color: {ACCENT_DARK};
     outline: none;
+}}
+QListView#ComboPopup::item {{
+    min-height: 28px;
+    padding: 3px 10px;
+    border: none;
+    border-radius: 4px;
+}}
+QListView#ComboPopup::item:hover, QListView#ComboPopup::item:selected {{
+    background: {ACCENT_SOFT};
+    color: {ACCENT_DARK};
+}}
+QListView#ComboPopup::item:disabled {{
+    color: {TEXT_FAINT};
 }}
 QCheckBox {{
     spacing: 6px;

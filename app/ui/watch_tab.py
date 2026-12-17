@@ -15,7 +15,6 @@ from typing import Any
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
-    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -33,7 +32,7 @@ from .. import difftree, watch
 from ..pairing import PairError, PairStore
 from . import theme
 from .changes_dialog import ChangesDialog
-from .common import CountCard, TaskWorker, fmt_size
+from .common import CountCard, StyledComboBox, TaskWorker, fmt_size
 from .diff_trees import TreePanel
 
 
@@ -141,7 +140,7 @@ class WatchTab(QWidget):
         title = QLabel("单盘自检")
         title.setObjectName("SectionTitle")
         top.addWidget(title)
-        self.target_combo = QComboBox()
+        self.target_combo = StyledComboBox()
         self.target_combo.setMinimumWidth(170)
         self.target_combo.currentIndexChanged.connect(self._on_target_selected)
         top.addWidget(self.target_combo, 1)

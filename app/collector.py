@@ -10,7 +10,7 @@ import os
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -26,8 +26,8 @@ EXIT_FLAGS: tuple[tuple[int, str], ...] = (
     (0x02, "设备无法打开"),
     (0x04, "部分 SMART 命令执行失败"),
     (0x08, "硬盘处于失效预警状态"),
-    (0x10, "曾有属性值越过阈值"),
-    (0x20, "当前属性值均高于阈值"),
+    (0x10, "当前预失效属性已达到阈值"),
+    (0x20, "历史上有属性达到过阈值"),
     (0x40, "错误日志中存在记录"),
     (0x80, "自检日志中存在错误"),
 )
@@ -239,7 +239,9 @@ def _type_args(dev_type: str) -> list[str]:
 
 def read_identity(name: str, dev_type: str = "auto") -> dict[str, Any]:
     """只读身份信息，不开 SMART 日志，速度快且不需要管理员权限。"""
-    _, info, _ = _run_json(["-j", "-i", *_type_args(dev_type), name])
+    rc, info, err = _run_json(["-j", "-i", *_type_args(dev_type), name])
+    if rc & FATAL_MASK:
+        raise CollectError(err.strip() or f"{name} 无法读取设备识别信息。")
     return info
 
 
@@ -250,11 +252,33 @@ def scan_devices() -> list[DiskDevice]:
     （后者在部分机器上会被解析成磁盘分区，导致读取失败），而且 pdN 的编号
     可以直接对上 WMI 的 PhysicalDrive 序号，方便取容量兜底。
     """
+    # SATA 口、设备编号和盘符都可能在插拔后改变，每次扫描必须重新获取映射。
+    global _wmi_cache, _letter_cache
+    _wmi_cache = None
+    _letter_cache = None
     devices: list[DiskDevice] = []
     if os.name == "nt":
         devices = _probe_physical_drives()
     if not devices:
         devices = _scan_open()
+    elif any(not device.reachable for device in devices):
+        # 部分桥接设备需要 smartctl 自动识别的设备类型，保留原有备用扫描能力。
+        try:
+            discovered = _scan_open()
+        except CollectError:
+            discovered = []
+        for candidate in discovered:
+            candidate_index = _physical_index(candidate.name)
+            for index, existing in enumerate(devices):
+                same_device = candidate.name == existing.name or (
+                    candidate_index is not None and candidate_index == _physical_index(existing.name)
+                )
+                if same_device:
+                    if candidate.reachable and not existing.reachable:
+                        devices[index] = candidate
+                    break
+            else:
+                devices.append(candidate)
     return devices
 
 
@@ -285,11 +309,20 @@ def _scan_open() -> list[DiskDevice]:
 def _probe_physical_drives(limit: int = 16, max_misses: int = 3) -> list[DiskDevice]:
     devices: list[DiskDevice] = []
     misses = 0
-    for index in range(limit):
+    # 优先使用系统枚举的实际编号，避免换接口后编号不连续而漏掉后面的硬盘。
+    known_sizes = _wmi_sizes()
+    indices = sorted(known_sizes) if known_sizes else range(limit)
+    for index in indices:
         name = f"/dev/pd{index}"
         try:
             info = read_identity(name)
-        except CollectError:
+        except CollectError as exc:
+            if index in known_sizes:
+                devices.append(DiskDevice(
+                    name=name, capacity_bytes=known_sizes[index], reachable=False,
+                    letters=tuple(_drive_letters().get(index, ())), error=str(exc),
+                ))
+                continue
             misses += 1
             if devices and misses >= max_misses:
                 break
@@ -298,6 +331,11 @@ def _probe_physical_drives(limit: int = 16, max_misses: int = 3) -> list[DiskDev
         dev = DiskDevice(name=name)
         _apply_identity(dev, info)
         if not dev.model and not dev.serial:
+            if index in known_sizes:
+                dev.reachable = False
+                dev.error = "系统发现了该硬盘，但无法读取型号和序列号。"
+                devices.append(dev)
+                continue
             misses += 1
             if devices and misses >= max_misses:
                 break
@@ -398,17 +436,38 @@ def read_snapshot(device: DiskDevice) -> Snapshot:
         ["-j", "-x", *_type_args(device.dev_type), device.name]
     )
 
+    if rc & FATAL_MASK:
+        detail = err.strip() or "；".join(text for bit, text in EXIT_FLAGS if rc & bit)
+        raise CollectError(f"{device.name} 读取失败：{detail}")
+
+    # 设备路径不是硬盘身份：扫描后若换盘，必须拒绝把新盘数据写进旧盘档案。
+    actual_serial = str(data.get("serial_number") or "").strip()
+    actual_model = str(data.get("model_name") or data.get("device", {}).get("model") or "").strip()
+    if device.serial:
+        if actual_serial.upper() != device.serial.strip().upper():
+            raise CollectError("硬盘序列号与扫描结果不一致或无法核实，请重新扫描后再检测。")
+        if device.model and actual_model and actual_model != device.model:
+            raise CollectError("硬盘型号与扫描结果不一致，请重新扫描后再检测。")
+    elif not device.model or actual_model != device.model:
+        raise CollectError("无法核实当前设备身份，请重新扫描后再检测。")
+    else:
+        actual_size = (data.get("user_capacity") or {}).get("bytes") or data.get("nvme_total_capacity")
+        if actual_size and device.capacity_bytes and int(actual_size) != device.capacity_bytes:
+            raise CollectError("无序列号硬盘的容量与扫描结果不一致，请重新扫描。")
+
+    # 保存本次读取到的真实识别信息，不沿用旧接口上的型号、序列号或盘符。
+    actual_device = replace(device)
+    _apply_identity(actual_device, data)
+    # 已核实序列号时，可沿用本次扫描的型号，避免权限造成字段缺失后另建档案。
+    actual_device.model = actual_device.model or device.model
+
     snapshot = Snapshot(
-        device=device,
+        device=actual_device,
         collected_at=datetime.now().replace(microsecond=0),
         exit_status=rc,
         raw=data,
     )
     snapshot.flags = [text for bit, text in EXIT_FLAGS if rc & bit]
-
-    if rc & FATAL_MASK:
-        detail = err.strip() or "；".join(snapshot.flags) or "未知原因"
-        raise CollectError(f"{device.name} 读取失败：{detail}")
 
     has_attrs = "ata_smart_attributes" in data
     has_nvme = "nvme_smart_health_information_log" in data
@@ -417,7 +476,7 @@ def read_snapshot(device: DiskDevice) -> Snapshot:
     # JSON 里不会记录"权限不足"这件事（只在 stdout 文本里），
     # 所以用"命令失败 + 属性在但日志缺"来推断。
     if snapshot.partial and has_attrs and not any(
-        key in data for key in ("ata_smart_error_log", "ata_smart_selftest_log")
+        key in data for key in ("ata_smart_error_log", "ata_smart_self_test_log", "ata_smart_selftest_log")
     ):
         snapshot.needs_admin = True
         snapshot.notes.append("错误日志与自检日志未读取，需要管理员权限。")
@@ -432,6 +491,8 @@ def read_snapshot(device: DiskDevice) -> Snapshot:
     support = data.get("smart_support") or {}
     if support and not support.get("available", True):
         snapshot.notes.append("该设备不支持 SMART。")
+    elif support.get("enabled") is False:
+        snapshot.notes.append("该设备的 SMART 未启用。")
 
     return snapshot
 
