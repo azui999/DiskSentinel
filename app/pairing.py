@@ -323,6 +323,36 @@ class PairStore:
             if not cur.rowcount:
                 raise PairError("没有找到这个冷备对")
 
+    def purge_deleted(self, pair_ids: list[int], target_ids: list[int]) -> int:
+        """一次事务清空已确认的回收站条目；已恢复的条目不删除，失败则全部回滚。"""
+        from . import verify
+
+        verify.ensure_schema(self)
+        with self.connect() as conn:
+            # 在核对删除状态前锁定写入，避免确认后已恢复的对象被误删。
+            conn.execute("BEGIN IMMEDIATE")
+
+            def clear(parent: str, ids: list[int], runs: list[tuple[str, str, list[tuple[str, str]]]]) -> int:
+                """表名来自下方固定映射；只处理快照中仍处于软删除状态的对象。"""
+                parameters = [(int(ident),) for ident in ids]
+                selected = f"SELECT id FROM {parent} WHERE id=? AND deleted_at<>''"
+                for run_table, owner_column, children in runs:
+                    run_ids = f"SELECT id FROM {run_table} WHERE {owner_column} IN ({selected})"
+                    for child_table, run_column in children:
+                        conn.executemany(f"DELETE FROM {child_table} WHERE {run_column} IN ({run_ids})", parameters)
+                    conn.executemany(f"DELETE FROM {run_table} WHERE {owner_column} IN ({selected})", parameters)
+                return conn.executemany(f"DELETE FROM {parent} WHERE id=? AND deleted_at<>''", parameters).rowcount
+
+            # 冷备对含结构与内容记录，单盘目标含固定基线与历次复检记录。
+            deleted = clear("pairs", pair_ids, [
+                ("runs", "pair_id", [("diffs", "run_id"), ("manifests", "run_id")]),
+                ("verify_runs", "pair_id", [("verify_files", "verify_run_id")]),
+            ])
+            deleted += clear("watch_targets", target_ids, [
+                ("watch_runs", "target_id", [("watch_files", "run_id")]),
+            ])
+        return deleted
+
     def last_run(self, pair_id: int) -> dict[str, Any] | None:
         """最近一次完成的比对（runs.finished=1）。"""
         with self.connect() as conn:

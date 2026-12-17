@@ -307,11 +307,9 @@ def load_watch(store, run_id: int) -> DirNode | None:
     from . import watch  # 延迟导入，避免循环
 
     issues: dict[str, str] = {}
-    try:
-        for row in watch.result_rows(store, int(run_id)):
-            issues[str(row["path"]).lower()] = str(row["category"])
-    except Exception:  # noqa: BLE001 - 重放失败时退化为"只显示清单不显示问题"
-        issues = {}
+    # 明细重放失败交给页面说明，不能清空问题后伪装成一致结果。
+    for row in watch.result_rows(store, int(run_id)):
+        issues[str(row["path"]).lower()] = str(row["category"])
 
     with store.connect() as conn:
         run_row = conn.execute(
@@ -377,9 +375,9 @@ def advice(node: FileNode) -> str:
     if node.issue == "missing":
         return "基线里有这个文件、现在找不到：确认是自己删除/移动的；不是的话要警惕盘有问题，尽快从备份恢复。"
     if node.issue == "modified":
-        return "大小或修改时间变了，通常是正常编辑或重新保存；内容是否完好已由指纹比对确认过。"
+        return "大小或修改时间与固定基线不同，请确认是否主动编辑或重新保存；仅凭这些变化不能确认文件完好。"
     if node.issue == "new":
-        return "基线建立之后新增的文件，属正常变动；下次复检会自动纳入比对。"
+        return "固定基线中没有这个文件。后续复检仍会标为新增；确认版本正确并重建基线后，才会纳入新的固定参照。"
     return ""
 
 

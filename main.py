@@ -54,7 +54,7 @@ _install_excepthook()
 
 def main() -> int:
     # 磁盘读取子进程只需标准库，避免启动子进程时加载整套界面与图形资源。
-    from PySide6.QtGui import QFont
+    from PySide6.QtGui import QFont, QIcon
     from PySide6.QtWidgets import QApplication
     from app.ui import theme
     from app.ui.main_window import MainWindow
@@ -62,6 +62,9 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("DiskSentinel")
     app.setApplicationDisplayName("磁盘哨兵")
+    # 应用图标统一用于主窗口及其弹窗，路径相对入口文件定位。
+    icon_path = Path(__file__).resolve().parent / "app" / "assets" / "disksentinel.png"
+    app.setWindowIcon(QIcon(str(icon_path)))
     app.setStyle("Fusion")
 
     font = QFont("Microsoft YaHei UI", 9)

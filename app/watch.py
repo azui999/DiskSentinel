@@ -25,13 +25,12 @@ import json
 import os
 import sqlite3
 import time
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import wait as futures_wait
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .pairing import PairError, PairStore
-from .verify import Control, Paused, _hash_file, _walk
+from .verify import Control, Paused
+from .file_io import IOClient, IOInterrupted
 
 ProgressFn = Callable[[dict[str, Any]], None]
 
@@ -51,9 +50,14 @@ CATEGORY_TEXT = {
     CAT_UNREADABLE: "无法读取",
 }
 
-_HASH_WORKERS = 6
-_QUEUE_DEPTH = 24
 
+def _read_errors(raw: str) -> list[str]:
+    """兼容旧版截断过的错误 JSON，保留原文，避免历史异常拖垮页面。"""
+    try:
+        value = json.loads(raw or "[]")
+    except ValueError:
+        return [raw]
+    return value if isinstance(value, list) else [str(value)]
 
 # --------------------------------------------------------------------------- #
 # 数据结构
@@ -83,12 +87,15 @@ class WatchResult:
     read_bytes: int = 0
     errors: list[str] = field(default_factory=list)
     seconds: float = 0.0
+    # 检查范围与中途变动独立保存，异常结果不能成为新基线。
+    scope: dict[str, Any] = field(default_factory=dict)
 
     @property
     def is_clean(self) -> bool:
         """没有丢失、没有内容损坏、没有读不出来的文件。新增/已修改属于正常使用痕迹。"""
         return (
-            self.counts[CAT_MISSING] == 0
+            not self.errors
+            and self.counts[CAT_MISSING] == 0
             and self.counts[CAT_CORRUPT] == 0
             and self.counts[CAT_UNREADABLE] == 0
         )
@@ -106,7 +113,7 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS watch_targets (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     name            TEXT NOT NULL,
-    path            TEXT NOT NULL UNIQUE,
+    path            TEXT NOT NULL,
     created         TEXT NOT NULL,
     baseline_run_id INTEGER,
     deleted_at      TEXT NOT NULL DEFAULT ''   -- 非空 = 已移入回收站（软删除）
@@ -147,6 +154,51 @@ def ensure_schema(store: PairStore) -> None:
         conn.executescript(_SCHEMA)
     # 老库/新库统一补上软删除列（回收站功能依赖）
     store.ensure_soft_delete()
+    with store.connect() as conn:
+        store._ensure_column(conn, "watch_runs", "scope_json", "TEXT NOT NULL DEFAULT '{}'")
+        # 兼容旧版：有读取或扫描错误的已完成记录不能再充当有效基线。
+        conn.execute("UPDATE watch_runs SET status='incomplete' WHERE status='finished'"
+                     " AND errors_json NOT IN ('[]', '')")
+        conn.execute("UPDATE watch_targets SET baseline_run_id=NULL WHERE baseline_run_id IN"
+                     " (SELECT id FROM watch_runs WHERE status='incomplete')")
+    # 旧表的全局路径唯一约束会阻止新建与回收站同路径的独立目标。
+    # 重建目标表时保留 ID、基线和自增序号，历史表仍通过原 ID 关联。
+    conn = store.connect()
+    try:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            indexes = conn.execute("PRAGMA index_list(watch_targets)").fetchall()
+            if any(index["origin"] == "u" for index in indexes):
+                sequence = conn.execute(
+                    "SELECT seq FROM sqlite_sequence WHERE name='watch_targets'"
+                ).fetchone()
+                conn.execute(
+                    "CREATE TABLE watch_targets_new ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,"
+                    "path TEXT NOT NULL, created TEXT NOT NULL, baseline_run_id INTEGER,"
+                    "deleted_at TEXT NOT NULL DEFAULT '')"
+                )
+                conn.execute(
+                    "INSERT INTO watch_targets_new"
+                    " (id, name, path, created, baseline_run_id, deleted_at)"
+                    " SELECT id, name, path, created, baseline_run_id, deleted_at"
+                    " FROM watch_targets"
+                )
+                conn.execute("DROP TABLE watch_targets")
+                conn.execute("ALTER TABLE watch_targets_new RENAME TO watch_targets")
+                if sequence:
+                    conn.execute(
+                        "UPDATE sqlite_sequence SET seq=MAX(seq, ?) WHERE name='watch_targets'",
+                        (sequence["seq"],),
+                    )
+            # 仅未删除目标限制路径重复，回收站可以保留同路径的多次删除记录。
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_watch_targets_active_path"
+                " ON watch_targets(path COLLATE NOCASE) WHERE deleted_at=''"
+            )
+    finally:
+        conn.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -202,28 +254,11 @@ class WatchStore:
             ).fetchone()
             if exists:
                 raise PairError(f"这个路径已经添加过了：{absolute}")
-            # path 有 UNIQUE 约束：回收站里可能有同路径的软删除行，
-            # 直接复用那一行（历史记录也一起回来），避免撞唯一索引
-            recycled = conn.execute(
-                "SELECT id FROM watch_targets WHERE path=? COLLATE NOCASE AND deleted_at<>''",
-                (absolute,),
-            ).fetchone()
+            # 新建始终分配独立 ID，不继承回收站中旧目标的基线和历史。
             count = conn.execute(
                 "SELECT COUNT(*) c FROM watch_targets WHERE deleted_at=''"
             ).fetchone()["c"]
             display_name = name.strip() or f"自检目标 {count + 1}"
-            if recycled:
-                conn.execute(
-                    "UPDATE watch_targets SET deleted_at='', name=? WHERE id=?",
-                    (display_name, int(recycled["id"])),
-                )
-                row = conn.execute(
-                    "SELECT id, name, path, created, baseline_run_id"
-                    " FROM watch_targets WHERE id=?",
-                    (int(recycled["id"]),),
-                ).fetchone()
-                return WatchTarget(row["id"], row["name"], row["path"],
-                                   row["created"], row["baseline_run_id"])
             cur = conn.execute(
                 "INSERT INTO watch_targets(name, path, created) VALUES(?,?,?)",
                 (display_name, absolute, time.strftime("%Y-%m-%d %H:%M:%S")),
@@ -244,13 +279,17 @@ class WatchStore:
                 raise PairError("没有找到这个自检目标（可能已被删除）")
 
     def restore(self, target_id: int) -> None:
-        with self.connect() as conn:
-            cur = conn.execute(
-                "UPDATE watch_targets SET deleted_at='' WHERE id=? AND deleted_at<>''",
-                (int(target_id),),
-            )
-            if not cur.rowcount:
-                raise PairError("没有找到这个可恢复的自检目标")
+        try:
+            with self.connect() as conn:
+                cur = conn.execute(
+                    "UPDATE watch_targets SET deleted_at='' WHERE id=? AND deleted_at<>''",
+                    (int(target_id),),
+                )
+                if not cur.rowcount:
+                    raise PairError("没有找到这个可恢复的自检目标")
+        except sqlite3.IntegrityError as exc:
+            # 同路径的新目标与旧目标独立，手动恢复也不能覆盖或合并它们。
+            raise PairError("当前已有相同路径的自检目标，请先将其移入回收站再恢复旧目标。") from exc
 
     def purge(self, target_id: int) -> None:
         """彻底删除目标及其全部自检记录（基线 + 历次复检）。"""
@@ -275,7 +314,8 @@ class WatchStore:
         """最近一次完成的复检（含摘要），没有基线时返回 None。"""
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT * FROM watch_runs WHERE target_id=? AND status='finished'"
+                "SELECT * FROM watch_runs WHERE target_id=?"
+                " AND status IN ('finished','incomplete','interrupted','paused')"
                 " ORDER BY id DESC LIMIT 1",
                 (int(target_id),),
             ).fetchone()
@@ -295,20 +335,38 @@ class WatchStore:
             "hashed_files": row["hashed_files"],
             "reused_files": row["reused_files"],
             "seconds": row["seconds"],
+            "status": row["status"],
+            "errors": _read_errors(row["errors_json"]),
+            "scope": json.loads(row["scope_json"] or "{}"),
         }
 
     def recent_checks(self, target_id: int, limit: int = 2) -> list[dict[str, Any]]:
-        """最近几次完成的复检（不含建立基线那次），用于"与上次对比"。"""
+        """当前固定基线下最近几次完成的复检，避免跨基线把告警消失误判为修复。"""
         with self.connect() as conn:
             rows = conn.execute(
                 "SELECT id, finished, started FROM watch_runs"
                 " WHERE target_id=? AND status='finished' AND kind='check'"
+                " AND baseline_run_id=(SELECT baseline_run_id FROM watch_targets WHERE id=?)"
                 " ORDER BY id DESC LIMIT ?",
-                (int(target_id), int(limit)),
+                (int(target_id), int(target_id), int(limit)),
             ).fetchall()
         return [
             {"run_id": r["id"], "timestamp": r["finished"] or r["started"]} for r in rows
         ]
+
+    def pending_run(self, target_id: int) -> dict[str, Any] | None:
+        """只查当前基线对应的最近一次未完成任务，供用户明确选择续跑。"""
+        with self.connect() as conn:
+            baseline = _baseline_run_id(conn, target_id)
+            row = conn.execute(
+                "SELECT wr.id, wr.started, wr.scope_json, COUNT(wf.key) AS saved_files FROM watch_runs wr"
+                " LEFT JOIN watch_files wf ON wf.run_id=wr.id AND wf.sha256<>'' AND wf.error=''"
+                " WHERE wr.target_id=? AND wr.baseline_run_id=?"
+                " AND wr.status IN ('running','paused','interrupted','incomplete')"
+                " GROUP BY wr.id ORDER BY wr.id DESC LIMIT 1",
+                (target_id, baseline),
+            ).fetchone()
+        return dict(row) if row else None
 
     def history(self, target_id: int, limit: int = 50) -> list[dict[str, Any]]:
         with self.connect() as conn:
@@ -347,55 +405,103 @@ def verify_target(
     target: WatchTarget,
     control: Control,
     progress: ProgressFn | None = None,
+    *, resume: bool = False,
 ) -> WatchResult:
-    """扫描 + 全量哈希 + 与固定基线比对。
-
-    首次运行只建立基线（counts 全为 0，baseline_created=True）；
-    之后每次都与基线比，报出 新增 / 丢失 / 已修改 / 内容损坏。
-    """
+    """完整读取并与固定基线比较；只有用户选择继续才沿用最近一次有效断点。"""
     tell = progress or (lambda _info: None)
     started = time.perf_counter()
     result = WatchResult()
-
     conn = watch.connect()
+    run_id = 0
     try:
-        conn.execute("PRAGMA journal_mode=WAL")
         baseline = _baseline_run_id(conn, target.id)
-        resume = _load_resume_hashes(conn, target.id)
-
-        cur = conn.execute(
-            "INSERT INTO watch_runs(target_id, kind, started, baseline_run_id)"
-            " VALUES(?,?,?,?)",
-            (target.id, "check" if baseline else "baseline",
-             time.strftime("%Y-%m-%d %H:%M:%S"), baseline or 0),
-        )
-        run_id = int(cur.lastrowid or 0)
-        conn.commit()
-
-        try:
-            _hash_into(conn, run_id, target.path, resume, result, control, tell)
-        except Paused:
-            result.seconds = time.perf_counter() - started
-            _finish_run(conn, run_id, result, status="paused")
-            raise
-
-        if baseline:
-            _compare_with_baseline(conn, run_id, baseline, result, tell)
+        pending = watch.pending_run(target.id) if resume else None
+        cached = _load_resume_hashes(conn, pending["id"]) if pending else {}
+        if pending:
+            # 续跑仍使用同一任务 ID；重新扫描中途退出也不会丢掉旧的有效断点。
+            run_id = int(pending["id"])
+            result.scope = json.loads(pending["scope_json"] or "{}")
+            conn.execute("UPDATE watch_runs SET status='running', finished='' WHERE id=?", (run_id,))
         else:
+            # 明确从头开始才放弃旧断点，历史清单继续保留。
+            conn.execute(
+                "UPDATE watch_runs SET status='abandoned' WHERE target_id=?"
+                " AND status IN ('running','paused','interrupted','incomplete')", (target.id,),
+            )
+            cur = conn.execute(
+                "INSERT INTO watch_runs(target_id, kind, started, baseline_run_id) VALUES(?,?,?,?)",
+                (target.id, "check" if baseline else "baseline",
+                 time.strftime("%Y-%m-%d %H:%M:%S"), baseline),
+            )
+            run_id = int(cur.lastrowid or 0)
+        conn.commit()
+        with IOClient(control, tell) as reader:
+            # 每次任务记录当前卷身份；文件读取前后继续核实，换盘或断联立即中断。
+            identity = reader.call("identity", target.path, side="当前")
+            if pending:
+                saved_identity = json.loads(pending["scope_json"] or "{}").get("identity", {})
+                # 旧断点未保存身份或当前已换盘时，全部重读，避免把别的盘的指纹带入结果。
+                if (saved_identity.get("volume"), saved_identity.get("serial")) != (identity["volume"], identity.get("serial")):
+                    cached = {}
+            tell({"phase": "scan"})
+            entries, skipped, result.scope = reader.scan(target.path, "当前")
+            result.scope["identity"] = identity
+            result.errors.extend(skipped)
+            _hash_into(conn, run_id, target.path, cached, result, control, tell,
+                       entries, reader, identity)
+            tell({"phase": "review"})
+            current, skipped, _scope = reader.scan(target.path, "当前")
+            result.errors.extend(f"结束复查：{message}" for message in skipped)
+            before = {e[0]: e[2:] for e in entries}
+            after = {e[0]: e[2:] for e in current}
+            changed = sorted(key for key in before.keys() | after.keys()
+                             if before.get(key) != after.get(key))
+            if changed:
+                result.scope["changed_paths"] = changed[:100]
+                result.errors.append(f"检查期间有 {len(changed)} 个路径新增、删除或变化，需要复核。")
+                conn.executemany(
+                    "UPDATE watch_files SET sha256='', error='检查期间路径发生变化，需要复核'"
+                    " WHERE run_id=? AND key=?", ((run_id, key) for key in changed),
+                )
+                conn.commit()
+            actual = reader.call("identity", target.path, side="当前")
+            if (actual["volume"], actual.get("serial")) != (identity["volume"], identity.get("serial")):
+                raise IOInterrupted("检查期间硬盘身份发生变化，请重新连接原硬盘。")
+        control.check()
+        if baseline:
+            _compare_with_baseline(conn, run_id, baseline, result, tell, control)
+        elif not result.errors:
             result.baseline_created = True
             result.counts[CAT_SAME] = result.files
-
         result.seconds = time.perf_counter() - started
-        _finish_run(conn, run_id, result, status="finished")
-        if not baseline:
-            conn.execute(
-                "UPDATE watch_targets SET baseline_run_id=? WHERE id=?",
-                (run_id, target.id),
-            )
+        _finish_run(conn, run_id, result, status="incomplete" if result.errors else "finished")
+        if result.baseline_created:
+            conn.execute("UPDATE watch_targets SET baseline_run_id=? WHERE id=?", (run_id, target.id))
             conn.commit()
+    except BaseException as exc:
+        if run_id:
+            result.seconds = time.perf_counter() - started
+            if not isinstance(exc, Paused):
+                result.errors.append(str(exc) or type(exc).__name__)
+            _finish_run(conn, run_id, result, status="paused" if isinstance(exc, Paused) else "interrupted")
+        raise
     finally:
         conn.close()
     return result
+
+
+def scope_text(scope: dict[str, Any]) -> str:
+    """把主动排除项与检查期间的变动分开说明，兼容未保存统计的旧记录。"""
+    parts = ["范围：普通文件；不单独比较空文件夹，不跟随符号链接或目录联接；跳过系统目录。"]
+    if "system_dirs" not in scope:
+        parts.append("该历史记录未保存排除项统计。")
+    else:
+        parts.append(f"排除系统目录 {scope.get('system_dirs', 0)} 个、链接 {scope.get('links', 0)} 个、空目录 {scope.get('empty_dirs', 0)} 个。")
+    if scope.get("examples"):
+        parts.append("排除示例：" + "、".join(scope["examples"]))
+    if scope.get("changed_paths"):
+        parts.append("检查期间变化的路径（最多 100 条）：\n" + "\n".join(scope["changed_paths"]))
+    return "\n".join(parts)
 
 
 def _baseline_run_id(conn: sqlite3.Connection, target_id: int) -> int:
@@ -413,110 +519,95 @@ def _baseline_run_id(conn: sqlite3.Connection, target_id: int) -> int:
 
 
 def _load_resume_hashes(
-    conn: sqlite3.Connection, target_id: int
+    conn: sqlite3.Connection, run_id: int
 ) -> dict[str, tuple[str, int, int]]:
-    """只能沿用**没跑完**那次复检的哈希（断点续跑）。
-
-    绝不能沿用已完成的复检：静默损坏不改大小和时间，
-    从旧结果借用哈希 = 这个文件根本没被检查过，却显示"一致"。
-    """
-    reuse: dict[str, tuple[str, int, int]] = {}
+    """只使用用户选择的最近任务中已提交、无错误的指纹。"""
     rows = conn.execute(
-        "SELECT wf.key, wf.sha256, wf.size, wf.mtime_ns"
-        " FROM watch_files wf JOIN watch_runs wr ON wr.id = wf.run_id"
-        " WHERE wr.target_id=? AND wr.status IN ('running','paused')"
-        " AND wf.sha256 != '' AND wf.error = ''",
-        (int(target_id),),
+        "SELECT key, sha256, size, mtime_ns FROM watch_files"
+        " WHERE run_id=? AND sha256<>'' AND error=''", (run_id,),
     )
-    for r in rows:
-        reuse[r["key"]] = (r["sha256"], r["size"], r["mtime_ns"])
-    return reuse
+    return {r["key"]: (r["sha256"], r["size"], r["mtime_ns"]) for r in rows}
 
 
 def _hash_into(
-    conn: sqlite3.Connection,
-    run_id: int,
-    root: str,
-    resume: dict[str, tuple[str, int, int]],
-    result: WatchResult,
-    control: Control,
-    tell: ProgressFn,
+    conn: sqlite3.Connection, run_id: int, root: str,
+    resume: dict[str, tuple[str, int, int]], result: WatchResult,
+    control: Control, tell: ProgressFn, entries: list[tuple[str, str, int, int]],
+    reader: IOClient, identity: dict[str, Any],
 ) -> None:
-    entries, skipped = _walk(root)
+    """顺序读取冷备盘；每个完成文件立即提交，暂停与异常不等待阻塞线程。"""
     result.files = len(entries)
     result.bytes = sum(e[2] for e in entries)
-    if skipped:
-        result.errors.extend(skipped[:200])
-
+    # 用同一事务替换扫描清单并回填断点，崩溃时整体回滚，不留下半份清单。
+    conn.execute("DELETE FROM watch_files WHERE run_id=?", (run_id,))
     conn.executemany(
-        "INSERT OR REPLACE INTO watch_files(run_id, key, display, size, mtime_ns)"
-        " VALUES(?,?,?,?,?)",
-        [(run_id, k, d, s, m) for k, d, s, m in entries],
+        "INSERT INTO watch_files(run_id, key, display, size, mtime_ns) VALUES(?,?,?,?,?)",
+        ((run_id, *entry) for entry in entries),
     )
+    # 先迁移有效断点再读取，重复暂停或崩溃仍可保留未处理到的旧进度。
+    for key, _display, size, mtime in entries:
+        cached = resume.get(key)
+        if cached and cached[1:] == (size, mtime):
+            conn.execute("UPDATE watch_files SET sha256=? WHERE run_id=? AND key=?",
+                         (cached[0], run_id, key))
     conn.commit()
-
-    done_bytes = 0
-    started = time.perf_counter()
-    last_report = started
-
-    with ThreadPoolExecutor(max_workers=_HASH_WORKERS) as pool:
-        pending: dict[Any, tuple[str, str, int, int]] = {}
-        iterator = iter(entries)
-
-        def submit_more() -> bool:
-            nonlocal done_bytes
-            while len(pending) < _QUEUE_DEPTH:
-                try:
-                    entry = next(iterator)
-                except StopIteration:
-                    return bool(pending)
-                key, display, size, mtime = entry
-                cached = resume.get(key)
-                if cached and cached[1] == size and cached[2] == mtime:
-                    conn.execute(
-                        "UPDATE watch_files SET sha256=?"
-                        " WHERE run_id=? AND key=?", (cached[0], run_id, key)
-                    )
-                    result.reused_files += 1
-                    done_bytes += size
-                    continue
-                control.check()
-                pending[pool.submit(_hash_file, os.path.join(root, display))] = entry
-            return True
-
-        keep = submit_more()
-        while pending:
-            control.check()
-            done, _ = futures_wait(pending, return_when="FIRST_COMPLETED")
-            for future in done:
-                key, display, size, mtime = pending.pop(future)
-                sha256, error = future.result()
-                conn.execute(
-                    "UPDATE watch_files SET sha256=?, error=? WHERE run_id=? AND key=?",
-                    (sha256, error, run_id, key),
-                )
-                result.hashed_files += 1
-                result.read_bytes += size
-                done_bytes += size
+    # 速度与剩余时间仅按实际需要读取的字节计算，断点沿用不虚增读取速度。
+    read_total = sum(size for key, _display, size, mtime in entries
+                     if not resume.get(key) or resume[key][1:] != (size, mtime))
+    done_bytes = read_done = read_processed = consecutive_errors = 0
+    started = last_report = time.perf_counter()
+    for index, (key, display, size, mtime) in enumerate(entries):
+        control.check()
+        cached = resume.get(key)
+        error = ""
+        if cached and cached[1:] == (size, mtime):
+            result.reused_files += 1
+        else:
+            def report(info: dict[str, Any]) -> None:
+                # 文件内部的真实读块进度也显示出来，大文件读取时仍能看到进展。
+                if info.get("phase") == "io":
+                    amount = info.get("read_bytes", 0)
+                    elapsed = max(time.perf_counter() - started, 0.001)
+                    rate = (read_done + amount) / elapsed
+                    tell({"phase": "hash", "path": display, "bytes": done_bytes + amount,
+                          "total_bytes": result.bytes, "rate": rate,
+                          "eta": max(0, read_total - read_processed - amount) / max(rate, 1),
+                          "files": result.hashed_files, "reused": result.reused_files})
+                else:
+                    tell(info)
+            reader.tell = report
+            try:
+                sha, error, _code = reader.hash(os.path.join(root, display), size, mtime,
+                                               "当前", root, identity)
                 if error:
-                    result.errors.append(f"{display}\t{error}")
+                    actual = reader.call("identity", root, side="当前")
+                    if (actual["volume"], actual.get("serial")) != (identity["volume"], identity.get("serial")):
+                        raise IOInterrupted("硬盘身份发生变化，已中断并保留进度。")
+                    reader.call("available", root, side="当前")
+            finally:
+                reader.tell = tell
+            conn.execute("UPDATE watch_files SET sha256=?, error=? WHERE run_id=? AND key=?",
+                         (sha, error, run_id, key))
             conn.commit()
-            keep = submit_more()
-
-            now = time.perf_counter()
-            if now - last_report >= 0.5:
-                last_report = now
-                elapsed = max(now - started, 1e-6)
-                rate = done_bytes / elapsed
-                tell({
-                    "phase": "hash", "side": "", "files": result.hashed_files,
-                    "reused": result.reused_files, "bytes": done_bytes,
-                    "total_bytes": result.bytes, "rate": rate,
-                    "eta": (result.bytes - done_bytes) / max(rate, 1.0),
-                })
-            if not keep and not pending:
-                break
-    conn.commit()
+            result.hashed_files += 1
+            read_processed += size
+            if error:
+                result.errors.append(f"{display}\t{error}")
+            else:
+                result.read_bytes += size
+                read_done += size
+        consecutive_errors = consecutive_errors + 1 if error else 0
+        if consecutive_errors >= 5:
+            raise IOInterrupted("连续 5 个文件读取失败，已中断并保存进度，请检查连接或硬盘状态。")
+        done_bytes += size
+        now = time.perf_counter()
+        if now - last_report < 0.5 and index < len(entries) - 1:
+            continue
+        last_report = now
+        rate = read_done / max(now - started, 0.001)
+        tell({"phase": "hash", "path": display, "files": result.hashed_files,
+              "reused": result.reused_files, "bytes": done_bytes, "total_bytes": result.bytes,
+              "rate": rate, "eta": max(0, read_total - read_processed) / max(rate, 1)})
 
 
 def _compare_with_baseline(
@@ -525,6 +616,7 @@ def _compare_with_baseline(
     baseline: int,
     result: WatchResult,
     tell: ProgressFn,
+    control: Control | None = None,
 ) -> None:
     """当前 run 与基线比对。两次 SQL：主比对（含新增/修改/损坏）+ 丢失。"""
     tell({"phase": "compare", "side": "", "files": result.hashed_files,
@@ -542,14 +634,16 @@ def _compare_with_baseline(
     )
 
     for r in rows:
-        if r["err"]:
+        if control:
+            control.check()
+        if r["err"] or not r["sha"]:
             # 连读都读不出来：可能是坏道，也可能文件被其他程序独占。
             # 单独一类，不能和"内容变了"混在一起——处理方式完全不同。
             result.counts[CAT_UNREADABLE] += 1
             result.rows.append({
                 "category": CAT_UNREADABLE, "path": r["display"], "size": r["size"],
                 "mtime": r["mtime"], "sha": "", "base_sha": "",
-                "note": f"读取失败：{r['err']}",
+                "note": f"读取失败：{r['err'] or '尚未取得有效内容指纹'}",
             })
             continue
 
@@ -588,6 +682,8 @@ def _compare_with_baseline(
         (baseline, run_id),
     )
     for r in missing:
+        if control:
+            control.check()
         result.counts[CAT_MISSING] += 1
         result.rows.append({
             "category": CAT_MISSING, "path": r["display"], "size": r["size"],
@@ -601,13 +697,14 @@ def _finish_run(
 ) -> None:
     conn.execute(
         "UPDATE watch_runs SET status=?, finished=?, files=?, bytes=?, counts_json=?,"
-        " reused_files=?, hashed_files=?, read_bytes=?, seconds=?, errors_json=?"
+        " reused_files=?, hashed_files=?, read_bytes=?, seconds=?, errors_json=?, scope_json=?"
         " WHERE id=?",
         (
             status, time.strftime("%Y-%m-%d %H:%M:%S"), result.files, result.bytes,
             json.dumps(result.counts), result.reused_files, result.hashed_files,
             result.read_bytes, result.seconds,
-            json.dumps(result.errors[:200], ensure_ascii=False)[:8000], run_id,
+            json.dumps(result.errors[:200], ensure_ascii=False),
+            json.dumps(result.scope, ensure_ascii=False), run_id,
         ),
     )
     conn.commit()
@@ -618,7 +715,7 @@ def all_runs(store: PairStore, limit: int = 200) -> list[dict[str, Any]]:
     ensure_schema(store)
     with store.connect() as conn:
         rows = conn.execute(
-            "SELECT wr.*, wt.name AS target_name FROM watch_runs wr"
+            "SELECT wr.*, wt.name AS target_name, wt.path AS target_path FROM watch_runs wr"
             " JOIN watch_targets wt ON wt.id = wr.target_id"
             " WHERE wt.deleted_at='' ORDER BY wr.id DESC LIMIT ?",
             (int(limit),),
@@ -633,6 +730,8 @@ def all_runs(store: PairStore, limit: int = 200) -> list[dict[str, Any]]:
             "source": "watch",
             "run_id": row["id"],
             "title": row["target_name"],
+            "target_id": row["target_id"],
+            "target_path": row["target_path"],
             "status": row["status"],
             "kind": row["kind"],
             "started": row["started"],
@@ -640,6 +739,11 @@ def all_runs(store: PairStore, limit: int = 200) -> list[dict[str, Any]]:
             "counts": counts,
             "files": row["files"],
             "seconds": row["seconds"],
+            "hashed_files": row["hashed_files"],
+            "reused_files": row["reused_files"],
+            "scope": json.loads(row["scope_json"] or "{}"),
+            "errors": _read_errors(row["errors_json"]),
+            "error_count": len(_read_errors(row["errors_json"])),
         })
     return out
 

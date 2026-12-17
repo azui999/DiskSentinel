@@ -5,10 +5,13 @@
 """
 from __future__ import annotations
 
+import sqlite3
+
 from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -31,7 +34,8 @@ class RecycleBinDialog(QDialog):
     def __init__(self, store: PairStore, watch_store: WatchStore, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("回收站")
-        self.resize(760, 440)
+        self.resize(860, 480)
+        self.setMinimumSize(760, 400)
         self.store = store
         self.watch = watch_store
         self._rows: list[tuple[str, int]] = []
@@ -43,13 +47,29 @@ class RecycleBinDialog(QDialog):
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
 
+        header = QHBoxLayout()
+        title = QLabel("已删除的记录")
+        title.setObjectName("SectionTitle")
+        header.addWidget(title)
+        self.count_label = QLabel("")
+        self.count_label.setObjectName("Muted")
+        header.addWidget(self.count_label)
+        header.addStretch(1)
+        layout.addLayout(header)
+
         hint = QLabel(
-            "删除的冷备对和自检目标会先放到这里，比对历史一并保留。"
-            "确认不再需要时再「彻底删除」，那之后历史记录不可找回。"
+            "移除的冷备对和自检目标在这里保留，可选择恢复。\n"
+            "彻底删除会同时清除相关基线与历史记录，无法恢复；硬盘上的文件不受影响。"
         )
-        hint.setObjectName("Faint")
+        hint.setObjectName("Muted")
         hint.setWordWrap(True)
         layout.addWidget(hint)
+
+        # 内容区独占剩余空间，空状态不再把顶部说明挤到页面中间。
+        content = QFrame()
+        content.setObjectName("Card")
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(8, 8, 8, 8)
 
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["类型", "名称", "位置", "删除时间"])
@@ -64,25 +84,29 @@ class RecycleBinDialog(QDialog):
         for column in (0, 1, 3):
             header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
         self.table.itemSelectionChanged.connect(self._update_buttons)
-        layout.addWidget(self.table, 1)
+        content_layout.addWidget(self.table, 1)
 
-        self.empty_label = QLabel("回收站是空的。")
-        self.empty_label.setObjectName("Faint")
+        self.empty_label = QLabel("回收站为空\n\n移除的冷备对和自检目标会显示在这里。")
+        self.empty_label.setObjectName("Muted")
         self.empty_label.setAlignment(Qt.AlignCenter)
-        layout.addWidget(self.empty_label)
+        content_layout.addWidget(self.empty_label, 1)
+        layout.addWidget(content, 1)
 
         bar = QHBoxLayout()
         bar.setSpacing(8)
         self.btn_restore = QPushButton("恢复所选")
-        self.btn_restore.setObjectName("Primary")
         self.btn_restore.clicked.connect(self._restore)
-        self.btn_purge = QPushButton("彻底删除")
+        self.btn_purge = QPushButton("删除所选")
         self.btn_purge.setToolTip("连同所有历史记录一起删除，无法恢复")
         self.btn_purge.clicked.connect(self._purge)
+        self.btn_purge_all = QPushButton("全部删除")
+        self.btn_purge_all.setToolTip("清空回收站中的全部记录及其历史，执行前需确认")
+        self.btn_purge_all.clicked.connect(self._purge_all)
         self.btn_close = QPushButton("关闭")
         self.btn_close.clicked.connect(self.accept)
         bar.addWidget(self.btn_restore)
         bar.addWidget(self.btn_purge)
+        bar.addWidget(self.btn_purge_all)
         bar.addStretch(1)
         bar.addWidget(self.btn_close)
         layout.addLayout(bar)
@@ -119,6 +143,7 @@ class RecycleBinDialog(QDialog):
             self.table.setCurrentCell(-1, -1)
 
         has = bool(entries)
+        self.count_label.setText(f"共 {len(entries)} 项")
         self.table.setVisible(has)
         self.empty_label.setVisible(not has)
         self._update_buttons()
@@ -136,6 +161,7 @@ class RecycleBinDialog(QDialog):
         current = self._current()
         self.btn_restore.setEnabled(current is not None)
         self.btn_purge.setEnabled(current is not None)
+        self.btn_purge_all.setEnabled(bool(self._rows))
 
     def _name_of(self, row: int) -> str:
         item = self.table.item(row, 1)
@@ -157,6 +183,38 @@ class RecycleBinDialog(QDialog):
         self.changed.emit()
         self.reload()
 
+    def _purge_all(self) -> None:
+        """点击全部删除后再次确认，仅删除用户看到的这批回收站记录。"""
+        entries = list(self._rows)
+        if not entries:
+            return
+        pair_ids = [ident for kind, ident in entries if kind == "pair"]
+        target_ids = [ident for kind, ident in entries if kind == "watch"]
+        box = QMessageBox(self)
+        box.setWindowTitle("确认全部删除")
+        box.setIcon(QMessageBox.Warning)
+        box.setText(f"彻底删除回收站中的全部 {len(entries)} 项记录？")
+        box.setInformativeText(
+            f"包含 {len(pair_ids)} 个冷备对、{len(target_ids)} 个自检目标。\n"
+            "相关基线与全部比对、复检历史会一并删除，之后无法恢复。\n"
+            "硬盘上的文件不会受影响。"
+        )
+        confirm = box.addButton("全部彻底删除", QMessageBox.DestructiveRole)
+        cancel = box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        if box.clickedButton() is not confirm:
+            return
+        try:
+            self.store.purge_deleted(pair_ids, target_ids)
+        except (PairError, sqlite3.Error) as exc:
+            QMessageBox.warning(self, "全部删除失败", f"未执行本次删除，回收站记录已保留。\n{exc}")
+            self.reload()
+            return
+        self.changed.emit()
+        self.reload()
+
     def _purge(self) -> None:
         current = self._current()
         if current is None:
@@ -173,8 +231,9 @@ class RecycleBinDialog(QDialog):
             "硬盘上的文件不会受任何影响。"
         )
         confirm = box.addButton("彻底删除", QMessageBox.DestructiveRole)
-        box.addButton("取消", QMessageBox.RejectRole)
-        box.setDefaultButton(box.buttons()[1])
+        cancel = box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
         box.exec()
         if box.clickedButton() is not confirm:
             return

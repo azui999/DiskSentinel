@@ -370,15 +370,29 @@ class PairTab(QWidget):
         results_layout.addWidget(self.diff_view, 1)
         layout.addWidget(self.results_box, 1)
 
+        # 与单盘自检统一：无目标时把标题、说明和新建入口集中放在页面中央。
+        self.empty_box = QFrame()
+        empty_layout = QVBoxLayout(self.empty_box)
+        empty_layout.setSpacing(14)
+        empty_layout.addStretch(1)
+        empty_title = QLabel("还没有冷备对")
+        empty_title.setObjectName("SectionTitle")
+        empty_title.setAlignment(Qt.AlignCenter)
+        empty_layout.addWidget(empty_title)
         self.empty_hint = QLabel(
-            "先建立一个冷备对\n\n"
-            "点击右上方【新建冷备对】，选择两块硬盘或两个文件夹。\n"
-            "建立后，可先检查文件是否齐全，再校验内容是否一致。"
+            "选择互为备份的两块硬盘或两个文件夹，建立一个冷备对。\n"
+            "建立后，可检查文件是否齐全，再校验内容是否一致。"
         )
         self.empty_hint.setObjectName("Muted")
         self.empty_hint.setWordWrap(True)
         self.empty_hint.setAlignment(Qt.AlignCenter)
-        layout.addWidget(self.empty_hint, 1)
+        empty_layout.addWidget(self.empty_hint)
+        empty_new = QPushButton("新建冷备对")
+        empty_new.setObjectName("Primary")
+        empty_new.clicked.connect(self.on_new)
+        empty_layout.addWidget(empty_new, 0, Qt.AlignHCenter)
+        empty_layout.addStretch(1)
+        layout.addWidget(self.empty_box, 1)
         self.idle_space = QWidget()
         layout.addWidget(self.idle_space, 1)
 
@@ -403,6 +417,7 @@ class PairTab(QWidget):
 
         has = bool(self._pairs)
         self.pair_combo.setVisible(has)
+        self.btn_new.setVisible(has)
         self.info_card.setVisible(has)
         self.actions_box.setVisible(has)
         self.btn_remove.setVisible(has)
@@ -410,7 +425,7 @@ class PairTab(QWidget):
         self.btn_compare.setEnabled(has and not self._busy)
         self.btn_verify.setEnabled(has and not self._busy)
         self.btn_incremental.setEnabled(has and self._content_reference is not None and not self._busy)
-        self.empty_hint.setVisible(not has)
+        self.empty_box.setVisible(not has)
         if not has:
             self.results_box.hide()
             self.idle_space.hide()

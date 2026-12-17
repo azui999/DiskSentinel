@@ -243,6 +243,13 @@ class MainWindow(QMainWindow):
         bar = QHBoxLayout()
         bar.setSpacing(10)
 
+        # 品牌区与窗口标题栏共用应用图标，缩小后仍保持一致的识别标记。
+        logo = QLabel()
+        logo.setFixedSize(32, 32)
+        logo.setPixmap(QApplication.windowIcon().pixmap(QSize(32, 32)))
+        logo.setToolTip("DiskSentinel · 磁盘哨兵")
+        bar.addWidget(logo)
+
         title = QLabel("DISKSENTINEL")
         title.setObjectName("AppTitle")
         bar.addWidget(title)

@@ -7,7 +7,7 @@
   * 行上只显示"文件名 + 关键问题"，大小/时间/指纹/建议放 tooltip 与底部详情；
   * 修改时间不参与判断（拷贝时间本来就会不同），文件是否同一份看名字+大小+指纹；
   * 有问题就是红色：内容损坏/大小不同加粗标红，缺失/只在单侧标红，
-    新增/已修改这类正常变动用灰蓝；父级文件夹跟随子树中最严重的问题着色；
+    新增/已修改这类正常变动用蓝色加粗并加浅蓝底；父级文件夹跟随子树中最严重的问题着色；
   * 没有问题的文件夹默认收缩，且只有在展开时才真正创建子项（大目录不卡）。
 """
 from __future__ import annotations
@@ -43,8 +43,8 @@ from .common import StyledComboBox, fmt_size
 # 一个文件夹里有太多问题文件时不自动展开，避免一次创建上万项卡住界面
 AUTO_EXPAND_LIMIT = 400
 
-# 有问题一律红：2=红+加粗（数据可能坏了），1=红（对不上），0=灰蓝（正常变动）
-SEV_COLOR = {2: theme.CRIT, 1: theme.CRIT, 0: theme.INFO}
+# 差异项均加粗：2/1 用红色表示风险，0 用醒目蓝色区分正常变动与未变化文件。
+SEV_COLOR = {2: theme.CRIT, 1: theme.CRIT, 0: theme.ACCENT}
 
 
 # ---------------------------------------------------------------------- #
@@ -84,11 +84,14 @@ def _file_item(node: FileNode, side: str, names: dict[str, str]) -> QTreeWidgetI
         color = SEV_COLOR[sev]
         item.setForeground(0, QColor(color))
         item.setForeground(1, QColor(color))
-        if sev >= 2:
-            font = item.font(1)
-            font.setBold(True)
-            item.setFont(0, font)
-            item.setFont(1, font)
+        font = item.font(0)
+        font.setBold(True)
+        item.setFont(0, font)
+        item.setFont(1, font)
+        if sev == 0:
+            # 浅蓝底覆盖文件名和状态两列，让新增、已修改等变动在灰色普通行中容易找到。
+            item.setBackground(0, QColor(theme.ACCENT_SOFT))
+            item.setBackground(1, QColor(theme.ACCENT_SOFT))
     else:
         item.setForeground(0, QColor(theme.TEXT_MUTED))
     return item
@@ -245,6 +248,8 @@ class TreePanel(QWidget):
         super().__init__(parent)
         self._names = names or {"a": "当前", "b": "基线"}
         self._root: DirNode | None = None
+        self._all_root: DirNode | None = None
+        self._base_path = ""
         self._index: dict[str, QTreeWidgetItem] = {}
 
         layout = QVBoxLayout(self)
@@ -272,6 +277,21 @@ class TreePanel(QWidget):
         bar.addWidget(self.btn_collapse)
         layout.addLayout(bar)
 
+        # 单盘自检与盘对页采用相同筛选方式，仅从已加载清单筛选，不重新读盘。
+        filters = QHBoxLayout()
+        filters.addWidget(QLabel("显示"))
+        self.filter_combo = StyledComboBox()
+        for text, category in (("全部文件", "all"), ("仅问题文件", "problems"),
+                               ("新增", "new"), ("丢失", "missing"), ("已修改", "modified"),
+                               ("内容损坏", "corrupt"), ("无法读取", "unreadable")):
+            self.filter_combo.addItem(text, category)
+        self.filter_combo.currentIndexChanged.connect(self._apply_filter)
+        filters.addWidget(self.filter_combo)
+        self.lbl_filtered = QLabel("")
+        self.lbl_filtered.setObjectName("Muted")
+        filters.addWidget(self.lbl_filtered, 1)
+        layout.addLayout(filters)
+
         self.label_side = QLabel("")
         self.label_side.setObjectName("Muted")
         self.label_side.setWordWrap(True)
@@ -279,6 +299,8 @@ class TreePanel(QWidget):
         layout.addWidget(self.label_side)
 
         self.tree = _make_tree()
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._show_context_menu)
         self.tree.itemExpanded.connect(self._on_expanded)
         self.tree.currentItemChanged.connect(self._on_current)
         layout.addWidget(self.tree, 1)
@@ -289,31 +311,87 @@ class TreePanel(QWidget):
     # ------------------------------------------------------------------ #
     def clear(self) -> None:
         self._root = None
+        self._all_root = None
+        self._base_path = ""
+        self.lbl_filtered.clear()
         self._index = {}
         self.tree.clear()
         self.lbl_summary.setText("")
         self.label_side.setText("")
         self.detail.reset()
 
-    def set_tree(self, root: DirNode | None, caption: str, source: str) -> None:
+    def set_tree(self, root: DirNode | None, caption: str, source: str,
+                 *, coverage_complete: bool = True, baseline_only: bool = False,
+                 base_path: str = "") -> None:
         self.clear()
+        self._base_path = base_path
         self.label_side.setText(caption)
         if root is None:
             return
-        self._root = root
-        self._fill_top(root)
+        self._all_root = root
+        self._apply_filter()
 
         problems = root.total_problems
         files = root.total_files
-        self.lbl_summary.setText(
-            f"· {source}结果 · 共 {files:,} 个文件，{problems:,} 个问题"
-            if problems
-            else f"· {source}结果 · 共 {files:,} 个文件，全部一致"
-        )
+        # 基线建立没有差异结论，未完成记录不能因为没有问题标记就显示全部一致。
+        conclusion = ("检查未完整结束，请查看异常说明" if not coverage_complete else
+                      "仅记录文件状态，未作差异判断" if baseline_only else
+                      f"{problems:,} 项差异" if problems else "未发现差异")
+        self.lbl_summary.setText(f"· {source}结果 · 共 {files:,} 个文件，{conclusion}")
         self.lbl_summary.setStyleSheet(
-            f"color:{theme.CRIT if problems else theme.OK}; font-size:12px;"
+            f"color:{theme.WARN if not coverage_complete else theme.TEXT_MUTED if baseline_only else theme.CRIT if problems else theme.OK}; font-size:12px;"
         )
         self.expand_problems()
+
+    def _apply_filter(self, _index: int = 0) -> None:
+        """保留原始清单，切换筛选时按需重建可见目录树。"""
+        if self._all_root is None:
+            return
+        category = self.filter_combo.currentData()
+
+        def files(node: DirNode):
+            for item in node.files.values():
+                if category == "all" or (category == "problems" and item.has_problem) or item.issue == category:
+                    yield item
+            for child in node.dirs.values():
+                yield from files(child)
+
+        self._root = self._all_root if category == "all" else difftree.build(files(self._all_root))
+        self.detail.reset()
+        self._fill_top(self._root)
+        self.lbl_filtered.setText(f"显示 {self._root.total_files:,} / {self._all_root.total_files:,} 个文件")
+        self.expand_problems()
+
+    def _show_context_menu(self, position: Any) -> None:
+        """只打开自检目录所在位置；历史路径已消失时退回最近存在的父目录。"""
+        item = self.tree.itemAt(position)
+        if item is None or not self._base_path:
+            return
+        payload = item.data(0, Qt.UserRole)
+        if not payload:
+            return
+        self.tree.setCurrentItem(item)
+        kind, node = payload
+        try:
+            root = Path(self._base_path).resolve()
+            folder = (root / node.path).resolve()
+        except (OSError, ValueError) as exc:
+            QMessageBox.information(self, "无法打开目录", str(exc))
+            return
+        if not folder.is_relative_to(root):
+            return
+        if kind == "file":
+            folder = folder.parent
+        while not folder.is_dir() and folder != root and folder != folder.parent:
+            folder = folder.parent
+        menu = QMenu(self)
+        # 与盘对文件树复用同一菜单样式，避免系统默认菜单出现黑色背景。
+        menu.setObjectName("FileContextMenu")
+        action = menu.addAction("打开此文件夹" if kind == "dir" else "打开所在文件夹")
+        if menu.exec(self.tree.viewport().mapToGlobal(position)) is action:
+            if not folder.is_dir() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+                QMessageBox.information(self, "无法打开目录", "该目录无法打开，请确认硬盘仍已连接。")
+        menu.deleteLater()
 
     def _fill_top(self, root: DirNode) -> None:
         self.tree.clear()
