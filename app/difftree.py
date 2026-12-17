@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass, field
-from typing import Iterable, Iterator
+from typing import Any, Iterable, Iterator
 
 MISSING = -1
 
@@ -28,6 +28,7 @@ CAT_TEXT = {
     "modified": "已修改",
     "corrupt": "内容损坏",
     "unreadable": "无法读取",
+    "history_changed": "历史内容变化",
 }
 
 # 严重程度：2=数据可能已经坏了（红），1=两侧/现状对不上（橙），0=正常变动（灰蓝）
@@ -42,6 +43,7 @@ SEVERITY = {
     "new": 0,
     "modified": 0,
     "mtime_diff": 0,
+    "history_changed": 0,
 }
 
 
@@ -58,6 +60,10 @@ class FileNode:
     sha_a: str = ""
     sha_b: str = ""
     issue: str = ""  # "" 表示两侧一致
+    history_a: str = ""
+    history_b: str = ""
+    previous_sha_a: str = ""
+    previous_sha_b: str = ""
 
     @property
     def has_problem(self) -> bool:
@@ -255,22 +261,41 @@ def load_verify(store, run_id: int) -> DirNode:
             " WHERE verify_run_id=? AND side='b' ORDER BY key",
             (int(run_id),),
         )
-        return build(list(_merge(cur_a, cur_b, issues, with_mtime=True)))
+        nodes = {node.path.lower(): node for node in _merge(cur_a, cur_b, issues, with_mtime=True)}
+        for row in conn.execute("SELECT key, side, history_state, previous_sha256 FROM verify_files WHERE verify_run_id=?",
+                                (int(run_id),)):
+            node = nodes.get(row["key"])
+            if node:
+                setattr(node, f"history_{row['side']}", row["history_state"])
+                setattr(node, f"previous_sha_{row['side']}", row["previous_sha256"])
+        return build(nodes.values())
 
 
-def load_latest(store, pair_id: int) -> tuple[DirNode | None, str]:
-    """优先用最近一次内容校验（信息最全），否则退回结构比对。
-
-    返回 (树, 来源说明)。
-    """
+def latest_result(store, pair_id: int) -> tuple[str, dict[str, Any] | None]:
+    """按完成时间选择最近结果，统计、文件树和历史对比共用同一个来源。"""
     from . import verify
 
     last = verify.last_verify(store, pair_id)
-    if last:
-        return load_verify(store, last["verify_run_id"]), "内容校验"
     run = store.last_run(pair_id)
+    # 时间统一为本地 ISO 格式；旧记录缺少完成时间时由存储层返回原时间。
+    # 两条旧记录同秒时无法还原先后，沿用内容结果；新记录使用微秒避免此歧义。
+    if last and (not run or last["timestamp"] >= run["timestamp"]):
+        return "verify", last
     if run:
-        return load_compare(store, run["run_id"]), "结构比对"
+        return "compare", run
+    return "", None
+
+
+def load_latest(store, pair_id: int) -> tuple[DirNode | None, str]:
+    """加载最近一次完成检查的文件树，返回 (树, 来源说明)。"""
+    source, record = latest_result(store, pair_id)
+    if record is None:
+        return None, ""
+    if source == "verify":
+        label = "增量内容校验" if record.get("incremental") else "完整内容校验"
+        return load_verify(store, record["verify_run_id"]), label
+    if source == "compare":
+        return load_compare(store, record["run_id"]), "结构比对"
     return None, ""
 
 
@@ -330,7 +355,9 @@ def advice(node: FileNode) -> str:
     if node.issue == "only_b":
         return "B 侧有这个文件、A 侧没有：确认它是新增的、还是 A 侧被误删。"
     if node.issue == "size_diff":
-        return "同名文件两侧大小不同，通常是一次拷贝没完成或文件被截断；以较大且能正常打开的一侧为准。"
+        return "同名文件两侧大小不同，可能是复制未完成、文件被截断或主动修改。结合历史指纹和文件内容确认正确版本，不能只按大小决定覆盖方向。"
+    if node.issue == "history_changed":
+        return "两侧当前内容一致，但与上次同侧记录不同。请确认是否主动修改或覆盖；不能仅凭历史变化认定损坏。"
     if node.issue == "content_diff":
         return (
             "大小相同，但 SHA-256 指纹不同——内容确实不一样。可能是静默损坏"

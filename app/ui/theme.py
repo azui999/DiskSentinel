@@ -79,6 +79,27 @@ _BRANCH_RULES = (
 )
 
 
+def _checkbox_checkmark() -> str:
+    """提供复选框的白色勾选图标，避免自绘方框后只剩不明显的原生小勾。"""
+    try:
+        directory = os.path.join(tempfile.gettempdir(), "DiskSentinel_theme")
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, "checkbox_checked.svg").replace("\\", "/")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(
+                '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">'
+                '<path d="M3.5 8 L6.5 11 L12.5 4.5" fill="none" stroke="#ffffff" '
+                'stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+            )
+        return path
+    except OSError:
+        return ""
+
+
+_CHECKMARK_PATH = _checkbox_checkmark()
+_CHECKMARK_RULE = f'image: url("{_CHECKMARK_PATH}");' if _CHECKMARK_PATH else ""
+
+
 QSS = f"""
 QWidget {{
     background: transparent;
@@ -152,6 +173,14 @@ QFrame#Info {{
 }}
 QLabel#InfoText {{
     color: #33507d;
+    font-size: 12px;
+}}
+QLabel#PairGuide {{
+    background: #f3f7ff;
+    color: #33507d;
+    border: 1px solid #d9e5fb;
+    border-radius: 7px;
+    padding: 8px 10px;
     font-size: 12px;
 }}
 QLabel#DiskGroup {{
@@ -359,6 +388,20 @@ QTreeWidget::branch:selected {{
 {_BRANCH_RULES}
 
 /* ---------- 输入控件 ---------- */
+QMenu#FileContextMenu {{
+    background: {CARD};
+    color: {TEXT};
+    border: 1px solid {BORDER_STRONG};
+    padding: 4px;
+}}
+QMenu#FileContextMenu::item {{
+    padding: 7px 20px;
+    border-radius: 4px;
+}}
+QMenu#FileContextMenu::item:selected {{
+    background: {ACCENT_SOFT};
+    color: {ACCENT_DARK};
+}}
 QPlainTextEdit, QTextBrowser {{
     background: {CARD};
     border: none;
@@ -430,7 +473,47 @@ QListView#ComboPopup::item:disabled {{
     color: {TEXT_FAINT};
 }}
 QCheckBox {{
-    spacing: 6px;
+    spacing: 8px;
+    min-height: 24px;
+    color: {TEXT};
+}}
+QCheckBox:hover {{
+    color: {ACCENT_DARK};
+}}
+QCheckBox:disabled {{
+    color: {TEXT_FAINT};
+}}
+/* 方框始终可见：未选中为白底灰框，选中为蓝底白勾，文字区域也可点击 */
+QCheckBox::indicator {{
+    width: 16px;
+    height: 16px;
+    border: 1px solid #b8c1cd;
+    border-radius: 4px;
+    background: {CARD};
+}}
+QCheckBox::indicator:unchecked:hover {{
+    border-color: {ACCENT};
+    background: {ACCENT_SOFT};
+}}
+QCheckBox::indicator:checked {{
+    border-color: {ACCENT};
+    background: {ACCENT};
+    {_CHECKMARK_RULE}
+}}
+QCheckBox::indicator:checked:hover {{
+    border-color: {ACCENT_DARK};
+    background: {ACCENT_DARK};
+}}
+QCheckBox::indicator:focus {{
+    border-color: {ACCENT_DARK};
+}}
+QCheckBox::indicator:unchecked:disabled {{
+    border-color: {BORDER};
+    background: #f2f3f5;
+}}
+QCheckBox::indicator:checked:disabled {{
+    border-color: #c7d6f5;
+    background: #c7d6f5;
 }}
 QProgressBar#ScanBar {{
     background: #e6e8ec;

@@ -32,7 +32,10 @@ from .diff_trees import DiffTrees, TreePanel
 _STATUS_TEXT = {
     "finished": "完成",
     "paused": "已中断",
-    "running": "进行中",
+    "running": "未结束",
+    "interrupted": "异常中断",
+    "incomplete": "检查不完整",
+    "abandoned": "已放弃续跑",
 }
 
 
@@ -148,8 +151,10 @@ class HistoryTab(QWidget):
                     title = f"{title}（建立基线）"
             elif kind == "compare":
                 type_text = "结构比对"
+            elif kind == "incremental":
+                type_text = "增量内容校验"
             else:
-                type_text = "内容校验"
+                type_text = "完整内容校验"
             self.run_table.setItem(row, 1, QTableWidgetItem(type_text))
             self.run_table.setItem(row, 2, QTableWidgetItem(title))
 
@@ -222,23 +227,44 @@ class HistoryTab(QWidget):
                     source = "结构比对"
                 else:
                     root = difftree.load_verify(self.store, record["run_id"])
-                    source = "内容校验"
+                    source = "增量内容校验" if record.get("kind") == "incremental" else "完整内容校验"
             except Exception as exc:  # noqa: BLE001
                 self.detail_label.setText(f"读取明细失败：{exc}")
                 self.pair_view.clear()
                 return
             path_a, path_b = self._pair_paths(record.get("pair_id"))
-            self.pair_view.set_tree(root, path_a, path_b, source)
+            self.pair_view.set_tree(
+                root, path_a, path_b, source,
+                coverage_complete=record.get("status") == "finished" and not record.get("error_count"),
+            )
 
-        if record.get("status") == "paused":
+        if record.get("status") in ("paused", "interrupted", "running", "abandoned"):
             self.detail_label.setText(
-                "这次校验中途停止了，没有产生比对结论。点【开始复检】或【内容校验】会继续。"
+                "这次任务没有完整结束，树中可能存在未读取文件，不能据此判断两侧一致。请到盘对校验选择继续或重新开始。"
             )
         else:
             counts = record.get("counts") or {}
             verdict, _ = _verdict(record)
             files = root.total_files if root is not None else 0
             self.detail_label.setText(f"{verdict} · 目录树共 {files:,} 个文件")
+            if record["source"] == "pair" and record.get("kind") != "compare":
+                resumed = record.get("resumed_files", 0) if record.get("kind") == "incremental" else record.get("reused_files", 0)
+                inherited = max(0, record.get("reused_files", 0) - resumed)
+                scope = f"本次读取 {record.get('hashed_files', 0):,} 个 · 断点续跑 {resumed:,} 个 · 沿用历史 {inherited:,} 个（两侧合计）"
+                if record.get("reference_timestamp"):
+                    scope += f" · 参照 {str(record['reference_timestamp'])[:19]}"
+                if record.get("removed_files"):
+                    scope += f" · 原问题已从两侧移除 {record['removed_files']:,} 项"
+                self.detail_label.setText(self.detail_label.text() + "\n" + scope)
+                self.detail_label.setWordWrap(True)
+        if record["source"] == "pair":
+            details = verify.scope_text(record.get("scope", {}))
+            errors = record.get("errors", [])
+            if errors:
+                details += "\n\n读取或扫描异常：\n" + "\n".join(errors)
+            self.detail_label.setToolTip(details)
+            if record.get("error_count"):
+                self.detail_label.setText(self.detail_label.text() + "\n" + "\n".join(errors[:3]))
 
     def _pair_paths(self, pair_id: Any) -> tuple[str, str]:
         for pair in self.store.pairs():
@@ -252,6 +278,12 @@ def _verdict(record: dict[str, Any]) -> tuple[str, str | None]:
     counts = record.get("counts") or {}
     if record.get("status") == "paused":
         return "中途停止", theme.WARN
+    if record.get("status") in ("incomplete", "interrupted"):
+        return "检查未完成，不能确认一致", theme.CRIT
+    if record.get("status") != "finished":
+        return "尚未完成", theme.TEXT_MUTED
+    if record.get("error_count"):
+        return f"读取或扫描异常 {record['error_count']:,} 条", theme.CRIT
     if record["source"] == "watch" and record.get("kind") == "baseline":
         return "建立基线", theme.TEXT_MUTED
 
@@ -270,6 +302,8 @@ def _verdict(record: dict[str, Any]) -> tuple[str, str | None]:
         bad.append(("无法读取", counts["unreadable"], theme.CRIT))
     if counts.get("size_diff"):
         bad.append(("大小不同", counts["size_diff"], theme.CRIT))
+    if counts.get("history_changed"):
+        bad.append(("历史内容变化，需确认", counts["history_changed"], theme.WARN))
     if bad:
         return " · ".join(f"{name} {n:,}" for name, n, _ in bad), bad[0][2]
 
@@ -283,6 +317,8 @@ def _verdict(record: dict[str, Any]) -> tuple[str, str | None]:
     if soft:
         return "无损坏（" + " · ".join(soft) + "）", theme.OK
     same = counts.get("same", 0)
+    if record.get("kind") == "incremental":
+        return "未发现差异（其余沿用历史）", theme.OK
     return (f"全部一致 {same:,}" if same else "无差异"), theme.OK
 
 

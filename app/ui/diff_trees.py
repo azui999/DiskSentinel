@@ -12,16 +12,20 @@
 """
 from __future__ import annotations
 
+from html import escape
+from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMenu,
+    QMessageBox,
     QPushButton,
     QSplitter,
     QTreeWidget,
@@ -34,7 +38,7 @@ from .. import difftree
 from ..difftree import DirNode, FileNode
 from ..pairing import _fmt_ts
 from . import theme
-from .common import fmt_size
+from .common import StyledComboBox, fmt_size
 
 # 一个文件夹里有太多问题文件时不自动展开，避免一次创建上万项卡住界面
 AUTO_EXPAND_LIMIT = 400
@@ -90,6 +94,16 @@ def _file_item(node: FileNode, side: str, names: dict[str, str]) -> QTreeWidgetI
     return item
 
 
+def _history_text(node: FileNode, side: str) -> str:
+    """同侧历史只提供版本线索，不据此自动选择覆盖方向。"""
+    text = {"unchanged": "与上次同侧指纹一致", "changed": "与上次同侧指纹不同",
+            "changed_after_difference": "与上次同侧指纹不同（上次两侧不一致）",
+            "new": "无同侧历史指纹", "not_read": "沿用历史，本次未重读",
+            "unreadable": "本次无法确认指纹"}.get(getattr(node, f"history_{side}"), "")
+    previous = getattr(node, f"previous_sha_{side}")
+    return text + (f"（上次 SHA {previous[:12]}…）" if previous else "")
+
+
 def _file_tooltip(node: FileNode, side: str, names: dict[str, str]) -> str:
     lines = [node.path, ""]
     for s, label in (("a", names["a"]), ("b", names["b"])):
@@ -103,6 +117,9 @@ def _file_tooltip(node: FileNode, side: str, names: dict[str, str]) -> str:
         if sha:
             bits.append(f"SHA {sha[:12]}")
         lines.append(f"{label}：{' · '.join(bits)}")
+        history = _history_text(node, s)
+        if history:
+            lines.append(history)
     text = node.issue_text(side)
     if text:
         lines.append("")
@@ -137,12 +154,16 @@ class _DetailBar(QFrame):
         layout.addWidget(self.lbl_a)
         layout.addWidget(self.lbl_b)
         layout.addWidget(self.lbl_advice)
+        self.reset()
 
     def reset(self) -> None:
         self.lbl_path.setText(self._hint)
         self.lbl_a.setText("")
         self.lbl_b.setText("")
         self.lbl_advice.setText("")
+        # 尚未选中文件时只显示一行引导，空白字段不应挤占文件列表高度。
+        for label in (self.lbl_a, self.lbl_b, self.lbl_advice):
+            label.hide()
 
     def show_dir(self, node: DirNode) -> None:
         self.lbl_path.setText(
@@ -152,10 +173,15 @@ class _DetailBar(QFrame):
         self.lbl_a.setText("")
         self.lbl_b.setText("")
         self.lbl_advice.setText("")
+        for label in (self.lbl_a, self.lbl_b, self.lbl_advice):
+            label.hide()
 
     def show_file(self, node: FileNode, names: dict[str, str]) -> None:
         color = SEV_COLOR[node.sev] if node.sev >= 0 else theme.TEXT
-        self.lbl_path.setText(f"<b style='color:{color}'>{node.path}</b>")
+        # 文件名中的 & 等字符必须作为文字显示，不能被详情条当作 HTML 实体解析。
+        self.lbl_path.setText(f"<b style='color:{color}'>{escape(node.path)}</b>")
+        for label in (self.lbl_a, self.lbl_b, self.lbl_advice):
+            label.show()
         for label, side in ((self.lbl_a, "a"), (self.lbl_b, "b")):
             if not node.exists(side):
                 label.setText(
@@ -168,6 +194,9 @@ class _DetailBar(QFrame):
             sha = node.side_sha(side)
             if sha:
                 bits.append(f"SHA-256 {sha[:12]}…")
+            history = _history_text(node, side)
+            if history:
+                bits.append(history)
             label.setText(f"{names[side]}：" + " · ".join(bits))
 
         if node.has_problem:
@@ -178,7 +207,9 @@ class _DetailBar(QFrame):
             )
         else:
             self.lbl_advice.setText(
-                "两侧文件名、大小一致；修改时间不参与判断，拷贝时间不同不算差异。"
+                "两侧记录的 SHA-256 指纹一致；本次实读与历史沿用范围请查看校验说明。"
+                if node.sha_a and node.sha_b else
+                "两侧文件名、大小一致，内容尚未校验；修改时间不同不算结构差异。"
             )
 
 
@@ -354,9 +385,11 @@ class DiffTrees(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._root: DirNode | None = None
+        self._all_root: DirNode | None = None
         self._index: dict[str, dict[str, QTreeWidgetItem]] = {"a": {}, "b": {}}
         self._syncing = False
         self._names = {"a": "A 侧", "b": "B 侧"}
+        self._paths: dict[str, str] = {}
         self._build_ui()
 
     # ------------------------------------------------------------------ #
@@ -396,6 +429,22 @@ class DiffTrees(QWidget):
         bar.addWidget(self.chk_sync)
         layout.addLayout(bar)
 
+        # 筛选重新构建共享行结构，仍按需创建子项，左右不会出现行错位。
+        filters = QHBoxLayout()
+        filters.addWidget(QLabel("显示"))
+        self.filter_combo = StyledComboBox()
+        for text, category in (("全部文件", "all"), ("仅问题文件", "problems"),
+                               ("只在 A", "only_a"), ("只在 B", "only_b"),
+                               ("大小不同", "size_diff"), ("内容不同", "content_diff"),
+                               ("无法读取", "unreadable"), ("历史内容变化", "history_changed")):
+            self.filter_combo.addItem(text, category)
+        self.filter_combo.currentIndexChanged.connect(self._apply_filter)
+        filters.addWidget(self.filter_combo)
+        self.lbl_filtered = QLabel("")
+        self.lbl_filtered.setObjectName("Muted")
+        filters.addWidget(self.lbl_filtered, 1)
+        layout.addLayout(filters)
+
         self.splitter = QSplitter(Qt.Horizontal)
         self.splitter.setChildrenCollapsible(False)
         self.box_a, self.tree_a, self.label_a = self._build_side()
@@ -422,6 +471,8 @@ class DiffTrees(QWidget):
         box_layout.addWidget(label)
 
         tree = _make_tree()
+        tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        tree.customContextMenuRequested.connect(lambda pos, t=tree: self._show_context_menu(t, pos))
         tree.itemExpanded.connect(lambda item, t=tree: self._on_expanded(t, item))
         tree.itemCollapsed.connect(lambda item, t=tree: self._on_collapsed(t, item))
         tree.currentItemChanged.connect(lambda cur, prev, t=tree: self._on_current(t, cur))
@@ -436,35 +487,66 @@ class DiffTrees(QWidget):
     # ------------------------------------------------------------------ #
     def clear(self) -> None:
         self._root = None
+        self._all_root = None
+        self.lbl_filtered.clear()
         self._index = {"a": {}, "b": {}}
+        self._paths = {}
         for tree in (self.tree_a, self.tree_b):
             tree.clear()
         self.lbl_summary.setText("")
         self.detail.reset()
 
-    def set_tree(self, root: DirNode | None, path_a: str, path_b: str, source: str) -> None:
+    def set_tree(
+        self, root: DirNode | None, path_a: str, path_b: str, source: str,
+        *, coverage_complete: bool = True,
+    ) -> None:
         self.clear()
+        self._paths = {"a": path_a, "b": path_b}
         self.label_a.setText(f"A · {path_a}")
         self.label_b.setText(f"B · {path_b}")
         self.label_a.setToolTip(path_a)
         self.label_b.setToolTip(path_b)
         if root is None:
             return
-        self._root = root
-
-        for tree, side in ((self.tree_a, "a"), (self.tree_b, "b")):
-            self._fill_top(tree, root, side)
+        self._all_root = root
+        self._apply_filter()
 
         problems = root.total_problems
         files = root.total_files
+        # 增量沿用与扫描不完整不能被表述为本次全部内容均已检查通过。
+        if not coverage_complete:
+            conclusion = f"{problems:,} 个问题；存在未完成的读取或扫描" if problems else "读取范围不完整，请查看异常说明"
+        elif problems:
+            conclusion = f"{problems:,} 个问题"
+        elif source.startswith("增量"):
+            conclusion = "未发现差异，其余沿用历史"
+        else:
+            conclusion = "全部一致"
         self.lbl_summary.setText(
-            f"· {source}结果 · 共 {files:,} 个文件，{problems:,} 个问题"
-            if problems
-            else f"· {source}结果 · 共 {files:,} 个文件，全部一致"
+            f"· {source}结果 · 共 {files:,} 个文件，{conclusion}"
         )
         self.lbl_summary.setStyleSheet(
-            f"color:{theme.CRIT if problems else theme.OK}; font-size:12px;"
+            f"color:{theme.CRIT if problems or not coverage_complete else theme.OK}; font-size:12px;"
         )
+        self.expand_problems()
+
+    def _apply_filter(self, _index: int = 0) -> None:
+        if self._all_root is None:
+            return
+        category = self.filter_combo.currentData()
+
+        def files(node: DirNode):
+            for item in node.files.values():
+                if category == "all" or (category == "problems" and item.has_problem) or item.issue == category:
+                    yield item
+            for child in node.dirs.values():
+                yield from files(child)
+
+        self._root = self._all_root if category == "all" else difftree.build(files(self._all_root))
+        self.detail.reset()
+        for tree, side in ((self.tree_a, "a"), (self.tree_b, "b")):
+            self._fill_top(tree, self._root, side)
+        self.lbl_filtered.setText(f"显示 {self._root.total_files:,} / {self._all_root.total_files:,} 个文件；问题 {self._all_root.total_problems:,} 个")
         self.expand_problems()
 
     def _fill_top(self, tree: QTreeWidget, root: DirNode, side: str) -> None:
@@ -493,7 +575,65 @@ class DiffTrees(QWidget):
             item.addChild(sub)
             self._index[side][child.path] = sub
         for file_node in node.sorted_files():
-            item.addChild(_file_item(file_node, side, self._names))
+            child = _file_item(file_node, side, self._names)
+            item.addChild(child)
+            self._index[side][file_node.path] = child
+
+    def _folder_target(self, tree: QTreeWidget, item: QTreeWidgetItem) -> Path | None:
+        """按右键所在的一侧定位，缺失项目退回该侧最近存在的父目录。"""
+        payload = item.data(0, Qt.UserRole)
+        if not payload:
+            return None
+        side = "a" if tree is self.tree_a else "b"
+        root = self._paths.get(side)
+        if not root:
+            return None
+        base = Path(root).resolve()
+        if not base.is_dir():
+            raise OSError("该侧目录当前无法访问，请连接硬盘后重试。")
+        kind, node = payload
+        target = base.joinpath(*node.path.split("/")).resolve()
+        if not target.is_relative_to(base):
+            raise ValueError("目标超出当前冷备目录，无法打开。")
+        # 文件打开父目录；文件夹打开自身；历史中已删除的目录逐级回退。
+        folder = target if kind == "dir" else target.parent
+        while not folder.is_dir() and folder != base:
+            folder = folder.parent
+        return folder
+
+    def _context_menu_for(self, tree: QTreeWidget, item: QTreeWidgetItem) -> QMenu | None:
+        """菜单只提供目录定位，不自动打开图片或修改源文件。"""
+        folder = self._folder_target(tree, item)
+        if folder is None:
+            return None
+        menu = QMenu(self)
+        menu.setObjectName("FileContextMenu")
+        kind = item.data(0, Qt.UserRole)[0]
+        action = menu.addAction("打开此文件夹" if kind == "dir" else "打开所在文件夹")
+        action.setToolTip(str(folder))
+        action.triggered.connect(lambda checked=False, target=folder: self._open_folder(target))
+        return menu
+
+    def _show_context_menu(self, tree: QTreeWidget, position: Any) -> None:
+        item = tree.itemAt(position)
+        if item is None:
+            return
+        tree.setCurrentItem(item)
+        try:
+            menu = self._context_menu_for(tree, item)
+        except (OSError, ValueError) as exc:
+            QMessageBox.information(self, "无法打开目录", str(exc))
+            return
+        if menu is not None:
+            try:
+                menu.exec(tree.viewport().mapToGlobal(position))
+            finally:
+                menu.deleteLater()
+
+    def _open_folder(self, folder: Path) -> None:
+        """通过系统文件管理器打开目录，处理右键后目录再次离线的情况。"""
+        if not folder.is_dir() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+            QMessageBox.information(self, "无法打开目录", "该目录无法打开，请确认硬盘仍已连接。")
 
     def _on_expanded(self, tree: QTreeWidget, item: QTreeWidgetItem) -> None:
         side = "a" if tree is self.tree_a else "b"

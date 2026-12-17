@@ -207,6 +207,7 @@ class MainWindow(QMainWindow):
         self._view_snapshot_id: str | None = None
         # 保留线程直到 finished，关闭窗口时异步等待，避免销毁仍在运行的 QThread。
         self._health_workers: set[Worker] = set()
+        self._closing_workers: set[QThread] = set()
         self._close_pending = False
 
         self._build_ui()
@@ -1151,12 +1152,31 @@ class MainWindow(QMainWindow):
             self.close()
 
     def closeEvent(self, event: Any) -> None:  # noqa: N802
-        if self._health_workers:
+        # 文件校验线程属于各页签；不能只等待硬盘健康线程就直接退出。
+        running = [worker for worker in self.findChildren(QThread) if worker.isRunning()]
+        if running or self._health_workers or self._closing_workers:
             self._close_pending = True
             event.ignore()
-            self.statusBar().showMessage("正在等待硬盘操作结束，完成后将自动关闭…")
+            self.centralWidget().setEnabled(False)
+            for worker in running:
+                control = getattr(worker, "control", None)
+                if control is not None:
+                    control.pause()
+                if worker not in self._closing_workers:
+                    self._closing_workers.add(worker)
+                    worker.finished.connect(lambda w=worker: self._closing_worker_finished(w))
+                    # 线程可能恰好在枚举后结束，补一次检查，避免错过 finished 而一直等待。
+                    if not worker.isRunning():
+                        QTimer.singleShot(0, lambda w=worker: self._closing_worker_finished(w))
+            self.statusBar().showMessage("正在保存任务进度并等待操作结束，完成后自动关闭…")
             return
         super().closeEvent(event)
+
+    def _closing_worker_finished(self, worker: QThread) -> None:
+        """结果与暂停信号处理完后再关闭，保持界面响应并避免销毁运行中的线程。"""
+        self._closing_workers.discard(worker)
+        if self._close_pending:
+            QTimer.singleShot(0, self.close)
 
     def _finish(self, on_ok: Callable[[Any], None], result: Any) -> None:
         self._set_busy(False)

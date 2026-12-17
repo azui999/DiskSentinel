@@ -16,6 +16,7 @@ import os
 import sqlite3
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -53,6 +54,9 @@ class Pair:
     path_a: str
     path_b: str
     created: str
+    # 身份与盘符分开保存；旧配对首次运行时由用户确认绑定。
+    identity_a: dict[str, Any] = field(default_factory=dict)
+    identity_b: dict[str, Any] = field(default_factory=dict)
 
 
 # 差异类别
@@ -86,10 +90,11 @@ class CompareResult:
         CAT_SAME: 0, CAT_ONLY_A: 0, CAT_ONLY_B: 0, CAT_SIZE: 0, CAT_MTIME: 0,
     })
     rows: list[DiffRow] = field(default_factory=list)   # 只含差异项
+    errors: list[str] = field(default_factory=list)
 
     @property
     def is_clean(self) -> bool:
-        return self.counts[CAT_ONLY_A] == 0 and self.counts[CAT_ONLY_B] == 0 \
+        return not self.errors and self.counts[CAT_ONLY_A] == 0 and self.counts[CAT_ONLY_B] == 0 \
             and self.counts[CAT_SIZE] == 0 and self.counts[CAT_MTIME] == 0
 
 
@@ -123,7 +128,8 @@ CREATE TABLE IF NOT EXISTS runs (
     counts_json  TEXT NOT NULL DEFAULT '{}',
     scan_seconds REAL NOT NULL DEFAULT 0,
     skipped_json TEXT NOT NULL DEFAULT '{}',
-    finished     INTEGER NOT NULL DEFAULT 0
+    finished     INTEGER NOT NULL DEFAULT 0,
+    completed_at TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS manifests (
     run_id    INTEGER NOT NULL REFERENCES runs(id),
@@ -170,6 +176,11 @@ class PairStore:
             # 老库补列：软删除标记（回收站）。表已存在时 CREATE TABLE 不会改动结构。
             self._ensure_column(conn, "pairs", "deleted_at", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "watch_targets", "deleted_at", "TEXT NOT NULL DEFAULT ''")
+            # 完成时间用于在结构比对与内容校验之间选择最新结果；旧记录保留原时间。
+            self._ensure_column(conn, "runs", "completed_at", "TEXT NOT NULL DEFAULT ''")
+            for side in ("a", "b"):
+                self._ensure_column(conn, "pairs", f"identity_{side}", "TEXT NOT NULL DEFAULT '{}'")
+            self._ensure_column(conn, "runs", "scope_json", "TEXT NOT NULL DEFAULT '{}'")
 
     @staticmethod
     def _ensure_column(conn: sqlite3.Connection, table: str, column: str, decl: str) -> None:
@@ -214,20 +225,33 @@ class PairStore:
         """未删除的冷备对（回收站里的不算）。"""
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT id, name, path_a, path_b, created FROM pairs"
+                "SELECT * FROM pairs"
                 " WHERE deleted_at='' ORDER BY id"
             ).fetchall()
-        return [Pair(r["id"], r["name"], r["path_a"], r["path_b"], r["created"]) for r in rows]
+        return [self._pair(r) for r in rows]
+
+    @staticmethod
+    def _pair(row: sqlite3.Row) -> Pair:
+        """统一装载卷身份，回收站恢复后也继续使用原硬盘身份。"""
+        return Pair(row["id"], row["name"], row["path_a"], row["path_b"], row["created"],
+                    json.loads(row["identity_a"]), json.loads(row["identity_b"]))
+
+    def bind(self, pair: Pair, resolved: list[Any]) -> None:
+        """只在用户确认后保存首次身份或盘符迁移，不删除历史或断点。"""
+        with self.connect() as conn:
+            conn.execute("UPDATE pairs SET path_a=?, path_b=?, identity_a=?, identity_b=? WHERE id=?",
+                         (resolved[0][0], resolved[1][0], json.dumps(resolved[0][1]),
+                          json.dumps(resolved[1][1]), pair.id))
 
     def deleted_pairs(self) -> list[tuple[Pair, str]]:
         """回收站里的冷备对：(配对, 删除时间)。"""
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT id, name, path_a, path_b, created, deleted_at FROM pairs"
+                "SELECT * FROM pairs"
                 " WHERE deleted_at<>'' ORDER BY deleted_at DESC, id DESC"
             ).fetchall()
         return [
-            (Pair(r["id"], r["name"], r["path_a"], r["path_b"], r["created"]), r["deleted_at"])
+            (self._pair(r), r["deleted_at"])
             for r in rows
         ]
 
@@ -304,7 +328,7 @@ class PairStore:
         with self.connect() as conn:
             row = conn.execute(
                 "SELECT * FROM runs WHERE pair_id=? AND finished=1 "
-                "ORDER BY id DESC LIMIT 1",
+                "ORDER BY COALESCE(NULLIF(completed_at,''),timestamp) DESC, id DESC LIMIT 1",
                 (int(pair_id),),
             ).fetchone()
         if row is None:
@@ -315,18 +339,22 @@ class PairStore:
             counts = {}
         return {
             "run_id": row["id"],
-            "timestamp": row["timestamp"],
+            "timestamp": row["completed_at"] or row["timestamp"],
             "files_a": row["files_a"],
             "files_b": row["files_b"],
             "counts": counts,
+            "errors": [f"{side.upper()}：{message}" for side, messages in
+                       json.loads(row["skipped_json"]).items() for message in messages],
+            "error_count": sum(len(items) for items in json.loads(row["skipped_json"]).values()),
+            "scope": json.loads(row["scope_json"]),
         }
 
     def recent_runs(self, pair_id: int, limit: int = 2) -> list[dict[str, Any]]:
         """最近几次完成的结构比对（新→旧），用于"与上次对比"。"""
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT id, timestamp FROM runs"
-                " WHERE pair_id=? AND finished=1 ORDER BY id DESC LIMIT ?",
+                "SELECT id, COALESCE(NULLIF(completed_at,''),timestamp) AS timestamp FROM runs"
+                " WHERE pair_id=? AND finished=1 ORDER BY timestamp DESC, id DESC LIMIT ?",
                 (int(pair_id), int(limit)),
             ).fetchall()
         return [{"run_id": r["id"], "timestamp": r["timestamp"]} for r in rows]
@@ -356,10 +384,14 @@ class PairStore:
                 "pair_id": row["pair_id"],
                 "title": row["pair_name"],
                 "started": row["timestamp"],
-                "finished": row["timestamp"],
+                "finished": row["completed_at"] or row["timestamp"],
                 "counts": counts,
                 "files": max(row["files_a"], row["files_b"]),
                 "seconds": row["scan_seconds"],
+                "error_count": sum(len(items) for items in json.loads(row["skipped_json"]).values()),
+                "scope": json.loads(row["scope_json"]),
+                "errors": [f"{side.upper()}：{message}" for side, messages in
+                           json.loads(row["skipped_json"]).items() for message in messages],
             })
         return out
 
@@ -522,32 +554,50 @@ def run_compare(
     store: PairStore,
     pair: Pair,
     progress: ProgressFn | None = None,
+    control: Any = None,
 ) -> tuple[CompareResult, int]:
     """扫描两侧 + 比对 + 落库，一步完成。返回 (比对结果, run_id)。"""
     tell = progress or (lambda _msg: None)
     timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
-    with store.connect() as conn:
+    from .file_io import IOClient
+
+    with store.connect() as conn, IOClient(control, lambda info: tell(
+        f"{info.get('side', '').upper()} 侧：{info.get('path', '')}"
+        + (f"（已 {info['idle']} 秒无进展，可暂停）" if info.get("phase") == "stalled" else "")
+    )) as reader:
+        reader.check_identity(pair)
         cur = conn.execute(
             "INSERT INTO runs(pair_id, timestamp) VALUES(?,?)",
             (pair.id, timestamp),
         )
         run_id = int(cur.lastrowid or 0)
 
-        tell("正在扫描 A 侧…")
-        stat_a = _scan_into(conn, run_id, "a", pair.path_a, tell)
-        tell("正在扫描 B 侧…")
-        stat_b = _scan_into(conn, run_id, "b", pair.path_b, tell)
+        stats = {}
+        for side in ("a", "b"):
+            tell(f"正在扫描 {side.upper()} 侧…")
+            started = time.perf_counter()
+            entries, skipped, scope = reader.scan(getattr(pair, f"path_{side}"), side)
+            conn.executemany("INSERT INTO manifests(run_id, side, key, display, size, mtime_ns) VALUES(?,?,?,?,?,?)",
+                             ((run_id, side, *entry) for entry in entries))
+            stats[side] = {"files": len(entries), "bytes": sum(e[2] for e in entries),
+                           "skipped": skipped, "scope": scope, "seconds": time.perf_counter() - started}
+        stat_a, stat_b = stats["a"], stats["b"]
+        reader.check_identity(pair)
         result = _compare_into(conn, run_id, tell)
+        result.errors = [f"{side.upper()}：{message}" for side, stat in stats.items() for message in stat["skipped"]]
 
         conn.execute(
             "UPDATE runs SET files_a=?, files_b=?, bytes_a=?, bytes_b=?,"
-            " counts_json=?, scan_seconds=?, skipped_json=?, finished=1 WHERE id=?",
+            " counts_json=?, scan_seconds=?, skipped_json=?, scope_json=?, completed_at=?, finished=1 WHERE id=?",
             (
                 stat_a["files"], stat_b["files"],
                 stat_a["bytes"], stat_b["bytes"],
                 json.dumps(result.counts),
                 stat_a["seconds"] + stat_b["seconds"],
                 json.dumps({"a": stat_a["skipped"], "b": stat_b["skipped"]}, ensure_ascii=False),
+                json.dumps({side: stat["scope"] for side, stat in stats.items()}, ensure_ascii=False),
+                # 微秒精度区分同一秒内连续完成的两种检查，不改变历史记录。
+                datetime.now().isoformat(sep=" ", timespec="microseconds"),
                 run_id,
             ),
         )

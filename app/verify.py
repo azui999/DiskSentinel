@@ -1,9 +1,9 @@
 """内容校验（P2）：逐文件读取内容计算 SHA-256，检测静默损坏。
 
 能力（docs/冷备对功能评估.md 的慢通道）：
-- 多线程哈希（4~8 线程并发读不同文件，吃满磁盘队列深度）；
+- 独立进程顺序读取，支持读取无进展超时与可靠中断，避免机械盘并发寻道；
 - 断点续跑：中断/暂停的校验下次继续时，已完成文件自动沿用，不重读；
-- 增量模式（可选，默认关闭）：连已完成的校验也沿用，size+mtime 未变就不重读；
+- 增量模式：重新扫描两侧，重读新增、变动和历史问题文件，其余沿用最近完成记录；
 - 暂停：协作式检查点，随时中断、进度已入库；
 - 比对：两侧清单按 key 流式归并，sha256 不同 → "内容不同"（你的照片案例就是它）。
 
@@ -24,8 +24,8 @@ import os
 import sqlite3
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Callable
 
 from .pairing import (
@@ -38,15 +38,15 @@ from .pairing import (
     PairError,
     PairStore,
 )
+from .file_io import IOClient, IOInterrupted
 
 ProgressFn = Callable[[dict[str, Any]], None]
 
 CAT_CONTENT = "content_diff"
-CATEGORY_EXTRA = {CAT_CONTENT: "内容不同"}
+CAT_UNREADABLE = "unreadable"
+CATEGORY_EXTRA = {CAT_CONTENT: "内容不同", CAT_UNREADABLE: "无法读取", "history_changed": "历史内容变化"}
 
 _READ_BLOCK = 4 << 20      # 4 MB 读块
-_HASH_WORKERS = 6          # 并发哈希线程（磁盘型任务）
-_QUEUE_DEPTH = 24          # 未完成任务背压上限
 
 
 class Paused(Exception):
@@ -75,20 +75,34 @@ class Control:
 class VerifyResult:
     counts: dict[str, int] = field(default_factory=lambda: {
         "same": 0, CAT_ONLY_A: 0, CAT_ONLY_B: 0,
-        CAT_SIZE: 0, CAT_MTIME: 0, CAT_CONTENT: 0,
+        CAT_SIZE: 0, CAT_MTIME: 0, CAT_CONTENT: 0, CAT_UNREADABLE: 0,
     })
     rows: list[dict[str, Any]] = field(default_factory=list)  # 差异行
     reused_files: int = 0        # 沿用历史哈希、未重读的文件数
     hashed_files: int = 0        # 本次实际读取计算的文件数
     read_bytes: int = 0          # 本次实际读取的字节数
     incremental: bool = False    # True = 增量模式（部分文件未逐字节读取）
+    base_run_id: int = 0         # 增量所依据的最近完成记录；完整校验不继承完成记录
+    resumed_files: int = 0       # 从同模式未完成任务续跑的两侧文件数
+    removed_files: int = 0       # 原问题路径已从两侧同时移除的数量，不计作内容修复
     errors: list[str] = field(default_factory=list)
     seconds: float = 0.0
+    history_run_id: int = 0      # 同侧历史比较独立于增量继承参照
+    scope: dict[str, Any] = field(default_factory=dict)
 
     @property
     def is_clean(self) -> bool:
-        keys = ("only_a", "only_b", "size_diff", "mtime_diff", "content_diff")
-        return all(self.counts.get(k, 0) == 0 for k in keys)
+        keys = ("only_a", "only_b", "size_diff", "mtime_diff", "content_diff", "unreadable", "history_changed")
+        return not self.errors and all(self.counts.get(k, 0) == 0 for k in keys)
+
+
+@dataclass
+class _ReusePlan:
+    """本轮可沿用的指纹，并区分历史继承和同一任务的断点续跑。"""
+
+    hashes: dict[tuple[str, str], tuple[str, int, int]] = field(default_factory=dict)
+    resumed: set[tuple[str, str]] = field(default_factory=set)
+    removed_files: int = 0
 
 
 # --------------------------------------------------------------------------- #
@@ -100,7 +114,7 @@ CREATE TABLE IF NOT EXISTS verify_runs (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     pair_id       INTEGER NOT NULL REFERENCES pairs(id),
     algorithm     TEXT NOT NULL DEFAULT 'sha256',
-    status        TEXT NOT NULL DEFAULT 'running',   -- running/paused/finished
+    status        TEXT NOT NULL DEFAULT 'running',   -- running/paused/finished/incomplete/interrupted/abandoned
     started       TEXT NOT NULL,
     finished      TEXT NOT NULL DEFAULT '',
     counts_json   TEXT NOT NULL DEFAULT '{}',
@@ -109,7 +123,11 @@ CREATE TABLE IF NOT EXISTS verify_runs (
     read_bytes    INTEGER NOT NULL DEFAULT 0,
     incremental   INTEGER NOT NULL DEFAULT 0,
     seconds       REAL NOT NULL DEFAULT 0,
-    errors_json   TEXT NOT NULL DEFAULT '[]'
+    errors_json   TEXT NOT NULL DEFAULT '[]',
+    base_run_id   INTEGER NOT NULL DEFAULT 0,
+    resumed_files INTEGER NOT NULL DEFAULT 0,
+    removed_files INTEGER NOT NULL DEFAULT 0,
+    error_count   INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS verify_files (
     verify_run_id INTEGER NOT NULL REFERENCES verify_runs(id),
@@ -120,6 +138,7 @@ CREATE TABLE IF NOT EXISTS verify_files (
     mtime_ns      INTEGER NOT NULL,
     sha256        TEXT NOT NULL DEFAULT '',          -- 空 = 还没算完
     error         TEXT NOT NULL DEFAULT '',
+    read_in_task  INTEGER NOT NULL DEFAULT 0,         -- 1 = 本任务实际读过或从同任务续跑
     PRIMARY KEY (verify_run_id, side, key)
 ) WITHOUT ROWID;
 """
@@ -134,6 +153,28 @@ def ensure_schema(store: PairStore) -> None:
             conn.execute(
                 "ALTER TABLE verify_runs ADD COLUMN incremental INTEGER NOT NULL DEFAULT 0"
             )
+        for name in ("base_run_id", "resumed_files", "removed_files", "error_count"):
+            if name not in columns:
+                conn.execute(f"ALTER TABLE verify_runs ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
+        if "history_run_id" not in columns:
+            conn.execute("ALTER TABLE verify_runs ADD COLUMN history_run_id INTEGER NOT NULL DEFAULT 0")
+        if "scope_json" not in columns:
+            conn.execute("ALTER TABLE verify_runs ADD COLUMN scope_json TEXT NOT NULL DEFAULT '{}'")
+        file_columns = {row["name"] for row in conn.execute("PRAGMA table_info(verify_files)")}
+        if "read_in_task" not in file_columns:
+            # 旧记录未区分继承和实读，不能冒充本次任务已经实际读取过的文件。
+            conn.execute("ALTER TABLE verify_files ADD COLUMN read_in_task INTEGER NOT NULL DEFAULT 0")
+        for name in ("previous_sha256", "history_state"):
+            if name not in file_columns:
+                conn.execute(f"ALTER TABLE verify_files ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+        # 兼容旧版把“读取有异常但流程结束”也存成 finished 的记录。
+        for row in conn.execute("SELECT id, errors_json FROM verify_runs WHERE status='finished' AND error_count=0 AND errors_json<>'[]'").fetchall():
+            try:
+                count = len(json.loads(row["errors_json"]))
+            except (ValueError, TypeError):
+                count = 1
+            if count:
+                conn.execute("UPDATE verify_runs SET status='incomplete', error_count=? WHERE id=?", (count, row["id"]))
     store.ensure_soft_delete()
 
 
@@ -141,19 +182,37 @@ def ensure_schema(store: PairStore) -> None:
 # 哈希
 # --------------------------------------------------------------------------- #
 
-def _hash_file(path: str) -> tuple[str, str]:
+def _hash_file(
+    path: str, expected_size: int | None = None, expected_mtime: int | None = None,
+    control: Control | None = None,
+) -> tuple[str, str]:
     """返回 (sha256, error)。error 非空表示读取失败。"""
     try:
         h = hashlib.sha256()
         with open(path, "rb") as f:
-            while chunk := f.read(_READ_BLOCK):
+            before = os.fstat(f.fileno())
+            if expected_size is not None and (before.st_size != expected_size or before.st_mtime_ns != expected_mtime):
+                return "", "文件在扫描后发生变化，请重新校验。"
+            while True:
+                # 大文件也按读块响应暂停；未完成的文件不写入有效指纹，续跑时重读。
+                if control:
+                    control.check()
+                chunk = f.read(_READ_BLOCK)
+                if not chunk:
+                    break
                 h.update(chunk)
+            after = os.fstat(f.fileno())
+            current = os.stat(path)
+            if (after.st_size, after.st_mtime_ns, current.st_ino) != (before.st_size, before.st_mtime_ns, before.st_ino):
+                return "", "文件在读取期间发生变化，请重新校验。"
+            if (current.st_size, current.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+                return "", "文件在读取期间被替换或修改，请重新校验。"
         return h.hexdigest(), ""
     except OSError as exc:
         return "", exc.strerror or str(exc)
 
 
-def _walk(root: str) -> tuple[list[tuple[str, str, int, int]], list[str]]:
+def _walk(root: str, control: Control | None = None) -> tuple[list[tuple[str, str, int, int]], list[str]]:
     """扫描目录文件（只读元数据）。返回 [(key, display, size, mtime_ns)], skipped。"""
     root_path = os.path.abspath(root)
     if not os.path.isdir(root_path):
@@ -162,6 +221,8 @@ def _walk(root: str) -> tuple[list[tuple[str, str, int, int]], list[str]]:
     skipped: list[str] = []
     stack = [root_path]
     while stack:
+        if control:
+            control.check()
         folder = stack.pop()
         try:
             it = os.scandir(folder)
@@ -171,6 +232,8 @@ def _walk(root: str) -> tuple[list[tuple[str, str, int, int]], list[str]]:
         with it:
             try:
                 for entry in it:
+                    if control:
+                        control.check()
                     try:
                         if entry.is_symlink():
                             continue
@@ -195,172 +258,264 @@ def _walk(root: str) -> tuple[list[tuple[str, str, int, int]], list[str]]:
 # --------------------------------------------------------------------------- #
 
 def verify_pair(
-    store: PairStore,
-    pair: Pair,
-    control: Control,
-    progress: ProgressFn | None = None,
-    incremental: bool = False,
+    store: PairStore, pair: Pair, control: Control,
+    progress: ProgressFn | None = None, incremental: bool = False,
+    *, resume: bool = True,
 ) -> VerifyResult:
-    """两侧扫描 + 哈希 + 盘间内容比对，一步完成。返回 VerifyResult。
-
-    incremental=False（默认，推荐）：两侧每个文件都重新读一遍内容，
-        只有"上次没跑完"的校验才沿用已算好的哈希。慢，但这才是真校验。
-    incremental=True：与历史校验相比 size+mtime 未变的文件直接沿用旧哈希，
-        快很多，但**无法发现静默损坏**（损坏不改大小和时间），仅适合日常快速看一眼。
-    """
+    """两侧扫描、读取、历史比对和结束复查；异常任务不成为成功参照。"""
     ensure_schema(store)
     tell = progress or (lambda _info: None)
     started = time.perf_counter()
     result = VerifyResult(incremental=incremental)
-
     conn = store.connect()
+    run_id = 0
+    stats: dict[str, dict[str, Any]] = {}
     try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        reuse = _load_reusable_hashes(conn, pair.id, incremental)
+        latest = conn.execute(
+            "SELECT id FROM verify_runs WHERE pair_id=? AND status='finished' AND error_count=0"
+            " ORDER BY finished DESC, id DESC LIMIT 1", (pair.id,),
+        ).fetchone()
+        latest_id = int(latest["id"]) if latest else 0
+        if incremental and not latest_id:
+            raise PairError("还没有完整完成的内容记录，请先运行完整内容校验。")
+        result.base_run_id = latest_id if incremental else 0
+        result.history_run_id = latest_id
+        if not resume:
+            # 明确选择从头校验后，旧断点保留在历史里，但不再自动复用。
+            conn.execute("UPDATE verify_runs SET status='abandoned' WHERE pair_id=?"
+                         " AND incremental=? AND status IN ('running','paused','interrupted','incomplete')",
+                         (pair.id, int(incremental)))
         cur = conn.execute(
-            "INSERT INTO verify_runs(pair_id, started) VALUES(?,?)",
-            (pair.id, time.strftime("%Y-%m-%d %H:%M:%S")),
+            "INSERT INTO verify_runs(pair_id, started, incremental, base_run_id, history_run_id) VALUES(?,?,?,?,?)",
+            (pair.id, time.strftime("%Y-%m-%d %H:%M:%S"), int(incremental), result.base_run_id, latest_id),
         )
         run_id = int(cur.lastrowid or 0)
         conn.commit()
-
-        stats: dict[str, dict[str, Any]] = {}
-        try:
+        with IOClient(control, tell) as reader:
+            reader.check_identity(pair)
+            scanned = {}
             for side, root in (("a", pair.path_a), ("b", pair.path_b)):
-                stats[side] = _verify_side(
-                    conn, run_id, side, root, reuse, result, control, tell
+                tell({"phase": "scan", "side": side})
+                entries, skipped, scope = reader.scan(root, side)
+                scanned[side] = entries
+                stats[side] = {"files": len(entries), "bytes": sum(e[2] for e in entries), "skipped": skipped}
+                result.scope[side] = scope
+                result.errors.extend(f"{side.upper()}：{message}" for message in skipped)
+            reuse = _load_reusable_hashes(conn, pair.id, incremental, result.base_run_id, latest_id, run_id, scanned)
+            # 开始读取前即保存两侧清单及有效断点，崩溃不会丢失尚未处理的另一侧旧进度。
+            for side, entries in scanned.items():
+                conn.executemany(
+                    "INSERT INTO verify_files(verify_run_id, side, key, display, size, mtime_ns) VALUES(?,?,?,?,?,?)",
+                    ((run_id, side, *entry) for entry in entries),
                 )
-        except Paused:
-            result.seconds = time.perf_counter() - started
-            _finish_run(conn, run_id, result, stats, status="paused")
-            raise
-
-        _compare(conn, run_id, result, tell)
+                for key, _display, size, mtime in entries:
+                    cached = reuse.hashes.get((side, key))
+                    if (side, key) in reuse.resumed and cached and cached[1:] == (size, mtime):
+                        conn.execute("UPDATE verify_files SET sha256=?, read_in_task=1"
+                                     " WHERE verify_run_id=? AND side=? AND key=?",
+                                     (cached[0], run_id, side, key))
+            conn.commit()
+            result.removed_files = reuse.removed_files if not result.errors else 0
+            for side, root in (("a", pair.path_a), ("b", pair.path_b)):
+                reader.check_identity(pair)
+                _verify_side(conn, run_id, side, root, reuse, result, control, tell, scanned[side], reader, pair)
+            # 长任务各文件读取时间不同，结束时复扫元数据，避免中途新增/改动被算作已确认。
+            for side, root in (("a", pair.path_a), ("b", pair.path_b)):
+                tell({"phase": "review", "side": side})
+                current, skipped, scope = reader.scan(root, side)
+                before = {e[0]: e[2:] for e in scanned[side]}
+                after = {e[0]: e[2:] for e in current}
+                changed = [key for key in before.keys() | after.keys() if before.get(key) != after.get(key)]
+                if changed:
+                    result.errors.append(f"{side.upper()} 侧校验期间有 {len(changed)} 个路径新增、删除或变化，需要复核。")
+                    result.scope.setdefault("changed_paths", {})[side] = changed[:100]
+                    # 已读取后又变化的指纹立即失效，下一次续跑必须重新读取。
+                    conn.executemany("UPDATE verify_files SET sha256='', error='校验期间路径发生变化，需要复核'"
+                                     " WHERE verify_run_id=? AND side=? AND key=?",
+                                     ((run_id, side, key) for key in changed))
+                    conn.commit()
+                result.errors.extend(f"{side.upper()} 侧结束复查：{message}" for message in skipped)
+            reader.check_identity(pair)
+        control.check()
+        _record_history(conn, run_id, result, control)
+        _compare(conn, run_id, result, tell, control)
         result.seconds = time.perf_counter() - started
-        _finish_run(conn, run_id, result, stats, status="finished")
+        _finish_run(conn, run_id, result, stats, status="incomplete" if result.errors else "finished")
+    except BaseException as exc:
+        if run_id:
+            # 先保存已提交结果；正在读取或尚未入库的文件下次重读。
+            result.seconds = time.perf_counter() - started
+            if not isinstance(exc, Paused):
+                result.errors.append(str(exc) or type(exc).__name__)
+            _finish_run(conn, run_id, result, stats, status="paused" if isinstance(exc, Paused) else "interrupted")
+        raise
     finally:
         conn.close()
     return result
 
 
 def _load_reusable_hashes(
-    conn: sqlite3.Connection, pair_id: int, incremental: bool
-) -> dict[tuple[str, str], tuple[str, int, int]]:
-    """可沿用的历史哈希：(side,key) -> (sha256, size, mtime_ns)。
+    conn: sqlite3.Connection, pair_id: int, incremental: bool, base_run_id: int,
+    latest_id: int, run_id: int, scanned: dict[str, list[tuple[str, str, int, int]]],
+) -> _ReusePlan:
+    """只采用单一最近参照和同模式断点，禁止从任意旧记录捡回已经过期的哈希。"""
+    plan = _ReusePlan()
+    present = {(side, entry[0]) for side, entries in scanned.items() for entry in entries}
+    if incremental:
+        baseline = {
+            (row["side"], row["key"]): row for row in conn.execute(
+                "SELECT side, key, sha256, size, mtime_ns, error FROM verify_files WHERE verify_run_id=?",
+                (base_run_id,),
+            )
+        }
+        forced: set[str] = set()
+        problems: set[str] = set()
+        for (side, key), row in baseline.items():
+            other = baseline.get(("b" if side == "a" else "a", key))
+            if (other is None or row["error"] or other["error"] or len(row["sha256"]) != 64
+                    or len(other["sha256"]) != 64 or row["size"] != other["size"]
+                    or row["sha256"] != other["sha256"]):
+                problems.add(key)
+            if (side, key) not in present:
+                forced.add(key)
+        forced.update(problems)
+        for side, entries in scanned.items():
+            for key, _display, size, mtime in entries:
+                old = baseline.get((side, key))
+                if old is None or old["size"] != size or old["mtime_ns"] != mtime:
+                    forced.add(key)
+        # 任一侧变化、新增或历史异常都禁用两侧的历史继承，即使复制保留了时间也会复查。
+        for identity, row in baseline.items():
+            if identity[1] not in forced and identity in present:
+                plan.hashes[identity] = (row["sha256"], row["size"], row["mtime_ns"])
+        plan.removed_files = sum(("a", key) not in present and ("b", key) not in present for key in problems)
 
-    默认只取**未完成**校验（running/paused）的哈希 = 断点续跑：
-    那些文件本来就在这一轮的待读清单里，只是上次没读完，沿用不会漏检。
-
-    跨已完成校验沿用是有害的：静默损坏不改 size/mtime，沿用即等于跳过校验。
-    所以只有用户显式选择增量模式时才这么做。
-    """
-    reuse: dict[tuple[str, str], tuple[str, int, int]] = {}
-    where = "vr.pair_id=? AND vf.sha256 != '' AND vf.error = ''"
-    if not incremental:
-        where += " AND vr.status IN ('running','paused')"
-    rows = conn.execute(
-        "SELECT vf.side, vf.key, vf.sha256, vf.size, vf.mtime_ns"
-        " FROM verify_files vf JOIN verify_runs vr ON vr.id = vf.verify_run_id"
-        f" WHERE {where}",
-        (pair_id,),
-    )
-    for r in rows:
-        reuse[(r["side"], r["key"])] = (r["sha256"], r["size"], r["mtime_ns"])
-    return reuse
+    # 只恢复最近完成任务之后、同模式且同参照的未完成任务，完整校验不能继承增量任务。
+    pending = conn.execute(
+        "SELECT id FROM verify_runs WHERE pair_id=? AND status IN ('running','paused','interrupted','incomplete')"
+        " AND incremental=? AND base_run_id=? AND id>? AND id<?"
+        " AND EXISTS (SELECT 1 FROM verify_files vf WHERE vf.verify_run_id=verify_runs.id"
+        " AND vf.read_in_task=1 AND vf.error='' AND length(vf.sha256)=64)"
+        " ORDER BY id DESC LIMIT 1",
+        (pair_id, int(incremental), base_run_id, latest_id, run_id),
+    ).fetchone()
+    if pending:
+        for row in conn.execute(
+            "SELECT side, key, sha256, size, mtime_ns FROM verify_files"
+            " WHERE verify_run_id=? AND error='' AND length(sha256)=64 AND read_in_task=1", (pending["id"],),
+        ):
+            identity = (row["side"], row["key"])
+            if identity in present:
+                plan.hashes[identity] = (row["sha256"], row["size"], row["mtime_ns"])
+                plan.resumed.add(identity)
+    return plan
 
 
 def _verify_side(
-    conn: sqlite3.Connection,
-    run_id: int,
-    side: str,
-    root: str,
-    reuse: dict[tuple[str, str], tuple[str, int, int]],
-    result: VerifyResult,
-    control: Control,
-    tell: ProgressFn,
-) -> dict[str, Any]:
-    """扫描 + 哈希一侧。边扫边入线程池（背压控制），完成即入库。"""
-    entries, skipped = _walk(root)
-    total_bytes = sum(e[2] for e in entries)
-    conn.executemany(
-        "INSERT OR REPLACE INTO verify_files"
-        "(verify_run_id, side, key, display, size, mtime_ns, sha256, error)"
-        " VALUES(?,?,?,?,?,?, '', '')",
-        [(run_id, side, k, d, s, m) for k, d, s, m in entries],
-    )
-    conn.commit()
-
-    errors: list[str] = []
-    done_bytes = 0
-    last_report = time.perf_counter()
+    conn: sqlite3.Connection, run_id: int, side: str, root: str,
+    reuse: _ReusePlan, result: VerifyResult, control: Control,
+    tell: ProgressFn, entries: list[tuple[str, str, int, int]], reader: IOClient, pair: Pair,
+) -> None:
+    """同侧顺序读取适合机械冷备盘；每个文件提交，异常时保留精确断点。"""
+    total = sum(entry[2] for entry in entries)
+    done = read_done = 0
+    consecutive_errors = 0
     started = time.perf_counter()
-
-    with ThreadPoolExecutor(max_workers=_HASH_WORKERS) as pool:
-        pending: dict[Any, tuple[str, str, int, int]] = {}   # future -> entry
-        iterator = iter(entries)
-
-        def submit_more() -> bool:
-            """队列有空位时继续提交，返回是否还有新提交。"""
-            nonlocal done_bytes
-            while len(pending) < _QUEUE_DEPTH:
-                try:
-                    entry = next(iterator)
-                except StopIteration:
-                    return bool(pending)
-                key, display, size, mtime = entry
-                cached = reuse.get((side, key))
-                if cached and cached[1] == size and cached[2] == mtime:
-                    # 沿用历史哈希（增量/断点续跑）：不重读文件
-                    conn.execute(
-                        "UPDATE verify_files SET sha256=?"
-                        " WHERE verify_run_id=? AND side=? AND key=?",
-                        (cached[0], run_id, side, key),
-                    )
-                    result.reused_files += 1
-                    done_bytes += size
-                    continue
-                control.check()
-                future = pool.submit(_hash_file, os.path.join(root, display))
-                pending[future] = entry
-            return True
-
-        keep = submit_more()
-        while pending:
-            control.check()   # 暂停检查点：批次之间及时响应
-            done, _ = futures_wait(pending, return_when="FIRST_COMPLETED")
-            for future in done:
-                key, display, size, mtime = pending.pop(future)
-                sha256, error = future.result()
-                conn.execute(
-                    "UPDATE verify_files SET sha256=?, error=?"
-                    " WHERE verify_run_id=? AND side=? AND key=?",
-                    (sha256, error, run_id, side, key),
-                )
-                result.hashed_files += 1
-                result.read_bytes += size
-                done_bytes += size
+    last_report = started
+    read_total = sum(size for key, _display, size, mtime in entries
+                     if not (reuse.hashes.get((side, key)) and reuse.hashes[(side, key)][1:] == (size, mtime)))
+    read_processed = 0
+    for index, (key, display, size, mtime) in enumerate(entries):
+        control.check()
+        cached = reuse.hashes.get((side, key))
+        if cached and cached[1:] == (size, mtime):
+            sha, error = cached[0], ""
+            real_read = int((side, key) in reuse.resumed)
+            result.reused_files += 1
+            result.resumed_files += real_read
+        else:
+            # 长文件按读块发送进展，界面不必等整个文件读完才更新。
+            def report(info: dict[str, Any]) -> None:
+                nonlocal last_report
+                if info.get("phase") == "io":
+                    amount = info.get("read_bytes", 0)
+                    elapsed = max(time.perf_counter() - started, 0.001)
+                    rate = (read_done + amount) / elapsed
+                    tell({"phase": "hash", "side": side, "path": display,
+                          "bytes": done + amount, "total_bytes": total,
+                          "rate": rate, "eta": max(0, read_total - read_processed - amount) / max(rate, 1),
+                          "reused": result.reused_files})
+                    last_report = time.perf_counter()
+                else:
+                    tell(info)
+            previous_tell = reader.tell
+            reader.tell = report
+            try:
+                sha, error, _code = reader.hash(os.path.join(root, display), size, mtime, side,
+                                               root, getattr(pair, f"identity_{side}"))
                 if error:
-                    errors.append(f"{display}\t{error}")
-                    result.errors.append(f"{display}\t{error}")
-            conn.commit()
-            keep = submit_more()
+                    # 文件级错误允许继续；检查根目录与卷身份，把整盘异常提升为任务中断。
+                    reader.check_identity(pair)
+                    reader.call("available", root, side=side)
+            finally:
+                reader.tell = previous_tell
+            real_read = 1
+            result.hashed_files += 1
+            if error:
+                result.errors.append(f"{side.upper()}：{display}\t{error}")
+            else:
+                result.read_bytes += size
+                read_done += size
+            read_processed += size
+        conn.execute("UPDATE verify_files SET sha256=?, error=?, read_in_task=?"
+                     " WHERE verify_run_id=? AND side=? AND key=?",
+                     (sha, error, real_read, run_id, side, key))
+        conn.commit()
+        consecutive_errors = consecutive_errors + 1 if error else 0
+        if consecutive_errors >= 5:
+            raise IOInterrupted(f"{side.upper()} 侧连续 5 个文件读取失败，已中断任务并保存进度。请检查连接或硬盘状态后再继续。")
+        done += size
+        now = time.perf_counter()
+        if now - last_report < 0.5 and index < len(entries) - 1:
+            continue
+        last_report = now
+        elapsed = max(time.perf_counter() - started, 0.001)
+        rate = read_done / elapsed
+        tell({"phase": "hash", "side": side, "path": display, "bytes": done,
+              "total_bytes": total, "rate": rate,
+              "eta": max(0, read_total - read_processed) / max(rate, 1), "reused": result.reused_files})
 
-            now = time.perf_counter()
-            if now - last_report >= 0.5:
-                last_report = now
-                elapsed = max(now - started, 1e-6)
-                rate = done_bytes / elapsed
-                remaining = (total_bytes - done_bytes) / max(rate, 1.0)
-                tell({
-                    "phase": "hash", "side": side, "files": result.hashed_files,
-                    "reused": result.reused_files, "bytes": done_bytes,
-                    "total_bytes": total_bytes, "rate": rate, "eta": remaining,
-                })
-            if not keep and not pending:
-                break
 
+def _record_history(conn: sqlite3.Connection, run_id: int, result: VerifyResult, control: Control) -> None:
+    """比较同一侧的历史 SHA；只描述变化，不推断哪一份是正确版本。"""
+    rows = conn.execute(
+        "SELECT now.side, now.key, now.sha256, now.error, now.read_in_task,"
+        " CASE WHEN old.error='' THEN old.sha256 ELSE '' END AS old_sha,"
+        " CASE WHEN other.error='' THEN other.sha256 ELSE '' END AS other_sha"
+        " FROM verify_files now LEFT JOIN verify_files old"
+        " ON old.verify_run_id=? AND old.side=now.side AND old.key=now.key"
+        " LEFT JOIN verify_files other ON other.verify_run_id=old.verify_run_id"
+        " AND other.key=old.key AND other.side<>old.side"
+        " WHERE now.verify_run_id=?", (result.history_run_id, run_id),
+    )
+    for row in rows:
+        control.check()
+        previous = row["old_sha"] or ""
+        if row["error"] or not row["sha256"]:
+            state = "unreadable"
+        elif not row["read_in_task"]:
+            state = "not_read"
+        elif not previous:
+            state = "new"
+        elif previous == row["sha256"]:
+            state = "unchanged"
+        else:
+            # 修复上次两侧不一致的文件仍展示历史变化，但不因此新增“待确认”问题。
+            state = "changed" if previous == row["other_sha"] else "changed_after_difference"
+        conn.execute("UPDATE verify_files SET previous_sha256=?, history_state=?"
+                     " WHERE verify_run_id=? AND side=? AND key=?",
+                     (previous, state, run_id, row["side"], row["key"]))
     conn.commit()
-    return {"files": len(entries), "bytes": total_bytes, "skipped": skipped}
 
 
 def _compare(
@@ -368,23 +523,26 @@ def _compare(
     run_id: int,
     result: VerifyResult,
     tell: ProgressFn,
+    control: Control | None = None,
 ) -> None:
     """两侧 verify_files 按 key 流式归并比对，差异写 diffs 型结果。"""
     tell({"phase": "compare", "side": "", "files": 0, "reused": result.reused_files,
           "bytes": 0, "total_bytes": 0, "rate": 0.0, "eta": 0.0})
     ca = conn.execute(
-        "SELECT key, display, size, mtime_ns, sha256 FROM verify_files"
+        "SELECT key, display, size, mtime_ns, sha256, error, history_state FROM verify_files"
         " WHERE verify_run_id=? AND side='a' ORDER BY key",
         (run_id,),
     )
     cb = conn.execute(
-        "SELECT key, display, size, mtime_ns, sha256 FROM verify_files"
+        "SELECT key, display, size, mtime_ns, sha256, error, history_state FROM verify_files"
         " WHERE verify_run_id=? AND side='b' ORDER BY key",
         (run_id,),
     )
     fa = ca.fetchone()
     fb = cb.fetchone()
     while fa is not None or fb is not None:
+        if control:
+            control.check()
         if fa is None:
             choice = 1
         elif fb is None:
@@ -409,7 +567,15 @@ def _compare(
             fb = cb.fetchone()
         else:
             # 修改时间不参与判断（拷贝时间本来就会不同），文件是否同一份看大小 + 哈希
-            if fa["size"] != fb["size"]:
+            if fa["error"] or fb["error"] or not fa["sha256"] or not fb["sha256"]:
+                # 两侧都存在但没有有效指纹时，不能把空指纹误判为内容一致。
+                result.counts[CAT_UNREADABLE] += 1
+                result.rows.append({
+                    "category": CAT_UNREADABLE, "path": fa["display"],
+                    "size_a": fa["size"], "size_b": fb["size"],
+                    "sha_a": fa["sha256"][:12], "sha_b": fb["sha256"][:12],
+                })
+            elif fa["size"] != fb["size"]:
                 result.counts[CAT_SIZE] += 1
                 result.rows.append({
                     "category": CAT_SIZE, "path": fa["display"],
@@ -423,6 +589,11 @@ def _compare(
                     "size_a": fa["size"], "size_b": fb["size"],
                     "sha_a": fa["sha256"][:12], "sha_b": fb["sha256"][:12],
                 })
+            elif "changed" in (fa["history_state"], fb["history_state"]):
+                # 两侧现在相同，但与历史不同仍需用户确认，不能被“当前一致”掩盖。
+                result.counts["history_changed"] = result.counts.get("history_changed", 0) + 1
+                result.rows.append({"category": "history_changed", "path": fa["display"],
+                                    "size_a": fa["size"], "size_b": fb["size"]})
             else:
                 result.counts["same"] += 1
             fa = ca.fetchone()
@@ -438,36 +609,53 @@ def _finish_run(
 ) -> None:
     conn.execute(
         "UPDATE verify_runs SET status=?, finished=?, counts_json=?,"
-        " reused_files=?, hashed_files=?, read_bytes=?, incremental=?, seconds=?, errors_json=?"
+        " reused_files=?, hashed_files=?, read_bytes=?, incremental=?, seconds=?, errors_json=?,"
+        " base_run_id=?, resumed_files=?, removed_files=?, error_count=?, history_run_id=?, scope_json=?"
         " WHERE id=?",
         (
             status,
-            time.strftime("%Y-%m-%d %H:%M:%S"),
+            # 使用实际完成时间和微秒精度，与结构比对统一判断哪一次结果更新。
+            datetime.now().isoformat(sep=" ", timespec="microseconds"),
             json.dumps(result.counts),
             result.reused_files, result.hashed_files, result.read_bytes,
             1 if result.incremental else 0,
             result.seconds,
-            json.dumps(result.errors, ensure_ascii=False)[:8000],
-            run_id,
+            # 截断每条详情而非截断 JSON 文本，确保历史记录始终能解析。
+            json.dumps([message[:1000] for message in result.errors[:100]], ensure_ascii=False),
+            result.base_run_id, result.resumed_files, result.removed_files, len(result.errors),
+            result.history_run_id, json.dumps(result.scope, ensure_ascii=False), run_id,
         ),
     )
     conn.commit()
 
 
-def last_verify(store: PairStore, pair_id: int) -> dict[str, Any] | None:
+def last_verify(store: PairStore, pair_id: int, *, successful_only: bool = False) -> dict[str, Any] | None:
     ensure_schema(store)   # 旧库可能还没有 incremental 列
     with store.connect() as conn:
+        condition = "status='finished' AND error_count=0" if successful_only else "status IN ('finished','incomplete')"
         row = conn.execute(
-            "SELECT * FROM verify_runs WHERE pair_id=? AND status='finished'"
-            " ORDER BY id DESC LIMIT 1",
+            "SELECT * FROM verify_runs WHERE pair_id=? AND " + condition +
+            " ORDER BY finished DESC, id DESC LIMIT 1",
             (int(pair_id),),
         ).fetchone()
+        full = conn.execute(
+            "SELECT finished FROM verify_runs WHERE pair_id=? AND status='finished' AND error_count=0 AND incremental=0"
+            " ORDER BY finished DESC, id DESC LIMIT 1", (int(pair_id),),
+        ).fetchone()
+        reference = conn.execute(
+            "SELECT finished FROM verify_runs WHERE id=?", (row["base_run_id"],),
+        ).fetchone() if row and row["base_run_id"] else None
+        history = conn.execute("SELECT finished FROM verify_runs WHERE id=?", (row["history_run_id"],)).fetchone() if row else None
     if row is None:
         return None
     try:
         counts = json.loads(row["counts_json"])
     except ValueError:
         counts = {}
+    try:
+        errors = json.loads(row["errors_json"])
+    except ValueError:
+        errors = ["旧记录的错误详情不完整，请重新核实。"]
     return {
         "verify_run_id": row["id"],
         "timestamp": row["finished"],
@@ -476,6 +664,17 @@ def last_verify(store: PairStore, pair_id: int) -> dict[str, Any] | None:
         "hashed_files": row["hashed_files"],
         "read_bytes": row["read_bytes"],
         "incremental": bool(row["incremental"]),
+        "base_run_id": row["base_run_id"],
+        "resumed_files": row["resumed_files"],
+        "removed_files": row["removed_files"],
+        "error_count": row["error_count"] or len(errors),
+        "status": row["status"],
+        "scope": json.loads(row["scope_json"]),
+        "history_run_id": row["history_run_id"],
+        "history_timestamp": history["finished"] if history else "",
+        "errors": errors,
+        "reference_timestamp": reference["finished"] if reference else "",
+        "last_full_timestamp": full["finished"] if full else "",
         "seconds": row["seconds"],
     }
 
@@ -486,12 +685,44 @@ def recent_runs(store: PairStore, pair_id: int, limit: int = 2) -> list[dict[str
     with store.connect() as conn:
         rows = conn.execute(
             "SELECT id, started, finished FROM verify_runs"
-            " WHERE pair_id=? AND status='finished' ORDER BY id DESC LIMIT ?",
+            " WHERE pair_id=? AND status='finished' ORDER BY finished DESC, id DESC LIMIT ?",
             (int(pair_id), int(limit)),
         ).fetchall()
     return [
         {"run_id": r["id"], "timestamp": r["finished"] or r["started"]} for r in rows
     ]
+
+
+def pending_run(store: PairStore, pair_id: int, incremental: bool) -> dict[str, Any] | None:
+    """提供可恢复任务及实际保存文件数，崩溃遗留 running 也属于未完成任务。"""
+    ensure_schema(store)
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT vr.*, (SELECT COUNT(*) FROM verify_files vf WHERE vf.verify_run_id=vr.id"
+            " AND vf.read_in_task=1 AND vf.error='' AND length(vf.sha256)=64) AS saved_files"
+            " FROM verify_runs vr WHERE pair_id=? AND incremental=?"
+            " AND status IN ('running','paused','interrupted','incomplete')"
+            " AND id>COALESCE((SELECT MAX(id) FROM verify_runs WHERE pair_id=? AND status='finished'),0)"
+            " ORDER BY id DESC LIMIT 1", (pair_id, int(incremental), pair_id),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def scope_text(scope: dict[str, Any]) -> str:
+    """主动排除与异常分开说明；空目录不参与文件校验。"""
+    parts = ["范围：普通文件；不单独比较空文件夹，不跟随符号链接或目录联接；跳过系统目录。"]
+    for side in ("a", "b"):
+        if side not in scope:
+            parts.append(f"{side.upper()}：该历史记录未保存排除项统计。")
+            continue
+        info = scope.get(side, {})
+        parts.append(f"{side.upper()}：排除系统目录 {info.get('system_dirs', 0)} 个、链接 {info.get('links', 0)} 个、空目录 {info.get('empty_dirs', 0)} 个")
+        if info.get("examples"):
+            parts.append("排除示例：" + "、".join(info["examples"]))
+        changed = scope.get("changed_paths", {}).get(side, [])
+        if changed:
+            parts.append("校验期间变化的路径（最多展示 100 条）：\n" + "\n".join(changed))
+    return "\n".join(parts)
 
 
 def run_rows(store: PairStore, run_id: int) -> list[dict[str, Any]]:
@@ -507,8 +738,11 @@ def all_runs(store: PairStore, limit: int = 200) -> list[dict[str, Any]]:
     ensure_schema(store)
     with store.connect() as conn:
         rows = conn.execute(
-            "SELECT vr.*, p.name AS pair_name FROM verify_runs vr"
+            "SELECT vr.*, p.name AS pair_name, base.finished AS reference_timestamp,"
+            " (SELECT COUNT(*) FROM verify_files vf WHERE vf.verify_run_id=vr.id"
+            " AND vf.read_in_task=1 AND vf.error='' AND length(vf.sha256)=64) AS saved_files FROM verify_runs vr"
             " JOIN pairs p ON p.id = vr.pair_id"
+            " LEFT JOIN verify_runs base ON base.id = vr.base_run_id"
             " WHERE p.deleted_at='' ORDER BY vr.id DESC LIMIT ?",
             (int(limit),),
         ).fetchall()
@@ -518,6 +752,10 @@ def all_runs(store: PairStore, limit: int = 200) -> list[dict[str, Any]]:
             counts = json.loads(row["counts_json"])
         except ValueError:
             counts = {}
+        try:
+            error_count = row["error_count"] or len(json.loads(row["errors_json"]))
+        except ValueError:
+            error_count = max(row["error_count"], 1)
         out.append({
             "source": "pair",
             "run_id": row["id"],
@@ -528,7 +766,16 @@ def all_runs(store: PairStore, limit: int = 200) -> list[dict[str, Any]]:
             "started": row["started"],
             "finished": row["finished"],
             "counts": counts,
-            "files": row["hashed_files"] + row["reused_files"],
+            "files": max(row["hashed_files"] + row["reused_files"], row["saved_files"]),
             "seconds": row["seconds"],
+            "base_run_id": row["base_run_id"],
+            "reused_files": row["reused_files"],
+            "hashed_files": row["hashed_files"],
+            "resumed_files": row["resumed_files"],
+            "removed_files": row["removed_files"],
+            "error_count": error_count,
+            "scope": json.loads(row["scope_json"]),
+            "errors": json.loads(row["errors_json"]),
+            "reference_timestamp": row["reference_timestamp"] or "",
         })
     return out

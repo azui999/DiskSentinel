@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -79,12 +79,12 @@ class RecycleBinDialog(QDialog):
         self.btn_purge = QPushButton("彻底删除")
         self.btn_purge.setToolTip("连同所有历史记录一起删除，无法恢复")
         self.btn_purge.clicked.connect(self._purge)
-        btn_close = QPushButton("关闭")
-        btn_close.clicked.connect(self.accept)
+        self.btn_close = QPushButton("关闭")
+        self.btn_close.clicked.connect(self.accept)
         bar.addWidget(self.btn_restore)
         bar.addWidget(self.btn_purge)
         bar.addStretch(1)
-        bar.addWidget(btn_close)
+        bar.addWidget(self.btn_close)
         layout.addLayout(bar)
 
     # ------------------------------------------------------------------ #
@@ -100,25 +100,30 @@ class RecycleBinDialog(QDialog):
                             target.path, deleted_at))
         entries.sort(key=lambda e: e[5], reverse=True)
 
-        self._rows = [(kind, ident) for kind, ident, *_ in entries]
-        self.table.setRowCount(len(entries))
-        for row, (_kind, _ident, type_text, name, where, deleted_at) in enumerate(entries):
-            self.table.setItem(row, 0, QTableWidgetItem(type_text))
-            self.table.setItem(row, 1, QTableWidgetItem(name))
-            where_item = QTableWidgetItem(where)
-            where_item.setToolTip(where)
-            self.table.setItem(row, 2, where_item)
-            stamp = QTableWidgetItem(deleted_at)
-            stamp.setForeground(Qt.gray)
-            self.table.setItem(row, 3, stamp)
+        # 重建期间屏蔽中间选择变化，避免旧行号短暂对应到新的对象。
+        with QSignalBlocker(self.table):
+            self._rows = [(kind, ident) for kind, ident, *_ in entries]
+            self.table.clearContents()
+            self.table.setRowCount(len(entries))
+            for row, (_kind, _ident, type_text, name, where, deleted_at) in enumerate(entries):
+                self.table.setItem(row, 0, QTableWidgetItem(type_text))
+                self.table.setItem(row, 1, QTableWidgetItem(name))
+                where_item = QTableWidgetItem(where)
+                where_item.setToolTip(where)
+                self.table.setItem(row, 2, where_item)
+                stamp = QTableWidgetItem(deleted_at)
+                stamp.setForeground(Qt.gray)
+                self.table.setItem(row, 3, stamp)
+            # 选中行和当前单元格都清空，打开、恢复和删除后均等待用户重新选择。
+            self.table.clearSelection()
+            self.table.setCurrentCell(-1, -1)
 
         has = bool(entries)
         self.table.setVisible(has)
         self.empty_label.setVisible(not has)
-        self.btn_restore.setEnabled(False)
-        self.btn_purge.setEnabled(False)
-        if has:
-            self.table.selectRow(0)
+        self._update_buttons()
+        # 初始焦点交给关闭按钮，避免表格获得焦点时自行定位到第一行。
+        self.btn_close.setFocus(Qt.OtherFocusReason)
 
     def _current(self) -> tuple[str, int] | None:
         rows = {index.row() for index in self.table.selectedItems()}

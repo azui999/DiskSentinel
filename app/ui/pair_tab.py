@@ -10,7 +10,6 @@ from typing import Any
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -27,6 +26,7 @@ from PySide6.QtWidgets import (
 from .. import difftree, pairing, verify
 from ..pairing import CompareResult, Pair, PairStore
 from ..verify import VerifyResult
+from ..file_io import IOClient, STALL_TIMEOUT_SECONDS
 from . import theme
 from .changes_dialog import ChangesDialog
 from .common import CountCard, StyledComboBox, TaskWorker, fmt_size as _fmt_size
@@ -136,6 +136,11 @@ class PairTab(QWidget):
         self._busy = False
         self._activity_text = "正在处理…"
         self._pairs: list[Pair] = []
+        # 同一次刷新共用一个结果来源，避免统计、文件树和引导分别选到不同记录。
+        self._result_source = ""
+        self._result_record: dict[str, Any] | None = None
+        self._content_reference: dict[str, Any] | None = None
+        self._incremental_mode = False
         self._build_ui()
         self._reload()
 
@@ -163,32 +168,35 @@ class PairTab(QWidget):
         self.btn_remove.setToolTip("移到回收站（保留比对历史，可恢复）")
         self.btn_remove.clicked.connect(self.on_remove)
         top.addWidget(self.btn_remove)
-        self.btn_compare = QPushButton("结构比对")
+        layout.addLayout(top)
+
+        self.btn_compare = QPushButton("开始结构比对")
         self.btn_compare.setToolTip(
             "扫描两侧的文件名、大小并比对（不读文件内容）。\n"
             "修改时间不参与判断——拷贝时间本来就会不同。\n"
             "能发现：缺文件 / 多文件 / 大小不同。"
         )
         self.btn_compare.clicked.connect(self.on_compare)
-        top.addWidget(self.btn_compare)
-        self.btn_verify = QPushButton("内容校验")
-        self.btn_verify.setObjectName("Primary")
+        self.btn_verify = QPushButton("完整内容校验")
         self.btn_verify.setToolTip(
             "读取两侧每个文件的内容计算 SHA-256 并比对（只读，不修改文件）。\n"
-            "这是发现静默损坏（如照片下半部分变纯色）的唯一手段。\n"
+            "能发现文件名和大小都一样、内容却不同的情况。\n"
             "首次校验要读完所有文件，大目录需要较长时间；支持暂停，"
             "下次校验自动沿用已完成部分。"
         )
         self.btn_verify.clicked.connect(self.on_verify)
-        top.addWidget(self.btn_verify)
+        self.btn_incremental = QPushButton("增量内容校验")
+        self.btn_incremental.setToolTip(
+            "补拷贝或修复后使用：重新扫描两侧，重读新增、变动和历史有问题的文件。\n"
+            "其余匹配文件沿用历史指纹，本次不重新读取；定期检查请使用完整内容校验。"
+        )
+        self.btn_incremental.clicked.connect(self.on_incremental_verify)
         self.btn_changes = QPushButton("与上次对比")
         self.btn_changes.setToolTip(
             "把最近两次运行的问题文件对比一下：哪些是这次新坏的、哪些已经修好了。\n"
-            "与页面上正在看的树用同一数据来源（优先内容校验，否则结构比对）。"
+            "与页面当前展示的检查类型一致，只比较最近两次同类记录。"
         )
         self.btn_changes.clicked.connect(self.on_compare_with_last)
-        top.addWidget(self.btn_changes)
-        layout.addLayout(top)
 
         # 信息卡
         self.info_card = QFrame()
@@ -215,6 +223,7 @@ class PairTab(QWidget):
         self.lbl_path_b.setObjectName("Muted")
         for lbl in (self.lbl_path_a, self.lbl_path_b):
             lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            lbl.setWordWrap(True)
 
         def path_row(letter: str, label: QLabel) -> QWidget:
             row = QFrame()
@@ -229,26 +238,106 @@ class PairTab(QWidget):
         self.row_b = path_row("B", self.lbl_path_b)
         self.lbl_last = QLabel("尚未比对过")
         self.lbl_last.setObjectName("Faint")
+        self.lbl_last.setWordWrap(True)
+        # 新建、结构检查和内容检查后分别说明下一步，不要求用户先理解所有按钮。
+        self.lbl_next = QLabel("")
+        self.lbl_next.setObjectName("PairGuide")
+        self.lbl_next.setWordWrap(True)
         info_layout.addWidget(self.lbl_pair_name)
         info_layout.addWidget(self.row_a)
         info_layout.addWidget(self.row_b)
         info_layout.addWidget(self.lbl_last)
-        layout.addWidget(self.info_card)
+        info_layout.addWidget(self.lbl_next)
+        info_layout.setAlignment(Qt.AlignTop)
+        # 信息放左侧，两种检查在右侧上下排列，共用一行以节省纵向空间。
+        summary_row = QHBoxLayout()
+        summary_row.setSpacing(12)
+        summary_row.addWidget(self.info_card, 2)
+
+        # 两种检查分别说明范围、限制和耗时；管理与历史操作不与主要动作混排。
+        self.actions_box = QWidget()
+        action_layout = QVBoxLayout(self.actions_box)
+        action_layout.setContentsMargins(0, 0, 0, 0)
+        action_layout.setSpacing(12)
+
+        def check_card(title: str, scope: str, detail: str, button: QPushButton, extra: QPushButton | None = None) -> QFrame:
+            """把检查范围与原有操作按钮放在一起，用户无需悬停就能知道区别。"""
+            card = QFrame()
+            card.setObjectName("Card")
+            # 按钮放在说明右侧，避免右侧两张卡片叠放后又占用过多高度。
+            body = QHBoxLayout(card)
+            body.setContentsMargins(14, 10, 14, 10)
+            body.setSpacing(12)
+            text = QVBoxLayout()
+            text.setSpacing(5)
+            heading = QLabel(title)
+            heading.setObjectName("SectionTitle")
+            heading.setWordWrap(True)
+            text.addWidget(heading)
+            scope_label = QLabel(scope)
+            scope_label.setObjectName("Muted")
+            scope_label.setWordWrap(True)
+            text.addWidget(scope_label)
+            detail_label = QLabel(detail)
+            detail_label.setObjectName("Faint")
+            detail_label.setWordWrap(True)
+            text.addWidget(detail_label)
+            body.addLayout(text, 1)
+            buttons = QVBoxLayout()
+            buttons.setSpacing(6)
+            buttons.addWidget(button)
+            if extra:
+                buttons.addWidget(extra)
+            body.addLayout(buttons)
+            return card
+
+        action_layout.addWidget(check_card(
+            "结构比对 · 快速检查文件是否齐全",
+            "比较相对路径、文件名和大小，不读取文件内容。",
+            "找出缺失、多出和大小不同的文件；速度较快，不能判断内容是否一致。",
+            self.btn_compare,
+        ), 1)
+        action_layout.addWidget(check_card(
+            "内容校验 · 核对文件清单与内容",
+            "完整校验：重新读取全部文件，适合定期检查长期存放的数据。",
+            "增量校验：只重读新增、变动和历史问题文件，适合补复制、修复后确认。两种模式均先扫描两侧清单，可暂停继续。",
+            self.btn_verify, self.btn_incremental,
+        ), 1)
+        summary_row.addWidget(self.actions_box, 3)
+        layout.addLayout(summary_row)
+
+        # 有检测记录后才展示结果，避免新建冷备对时满屏空卡片和空文件树。
+        self.results_box = QFrame()
+        self.results_box.setObjectName("Card")
+        results_layout = QVBoxLayout(self.results_box)
+        results_layout.setContentsMargins(14, 12, 14, 12)
+        results_layout.setSpacing(10)
+        result_header = QHBoxLayout()
+        self.result_label = QLabel("")
+        self.result_label.setObjectName("SectionTitle")
+        self.result_label.setWordWrap(True)
+        result_header.addWidget(self.result_label, 1)
+        self.btn_scope = QPushButton("检查说明")
+        self.btn_scope.setToolTip("查看检查范围、主动排除项与读取异常详情")
+        self.btn_scope.clicked.connect(self._show_scope)
+        result_header.addWidget(self.btn_scope)
+        result_header.addWidget(self.btn_changes)
+        results_layout.addLayout(result_header)
 
         # 统计卡行
         cards = QHBoxLayout()
         cards.setSpacing(10)
-        self.card_same = CountCard("完全一致", "两侧文件名、大小都相同的文件数（修改时间不参与判断）")
+        self.card_same = CountCard("匹配文件", "结构比对仅表示路径和大小匹配；内容校验还会核对文件内容指纹。")
         self.card_only_a = CountCard("只在 A", "只有 A 侧有、B 侧缺失的文件（通常是漏同步）")
         self.card_only_b = CountCard("只在 B", "只有 B 侧有、A 侧缺失的文件（通常是 B 侧多出来的）")
         self.card_size = CountCard("大小不同", "同名文件两侧大小不一样，多半是没拷完或被截断")
         self.card_content = CountCard(
-            "内容不同", "大小相同、但 SHA-256 指纹不同——这是静默损坏的唯一证据"
+            "内容不同", "大小相同但 SHA-256 指纹不同，说明两侧内容不一致；需要进一步核实哪一份正确。"
         )
         for card in (self.card_same, self.card_only_a, self.card_only_b,
                      self.card_size, self.card_content):
             cards.addWidget(card, 1)
-        layout.addLayout(cards)
+        results_layout.addLayout(cards)
 
         # 进度区（内容校验运行时显示）
         self.progress_box = QFrame()
@@ -274,18 +363,24 @@ class PairTab(QWidget):
         self.status_label = QLabel("")
         self.status_label.setObjectName("Faint")
         self.status_label.setWordWrap(True)
-        layout.addWidget(self.status_label)
+        results_layout.addWidget(self.status_label)
 
         # 差异明细：左右两棵对齐的文件树（同步滚动），问题文件标红
         self.diff_view = DiffTrees()
-        layout.addWidget(self.diff_view, 1)
+        results_layout.addWidget(self.diff_view, 1)
+        layout.addWidget(self.results_box, 1)
 
         self.empty_hint = QLabel(
-            "还没有冷备对。点【新建冷备对】，把两块互为备份的硬盘（或要同步的子目录）配成一对。"
+            "先建立一个冷备对\n\n"
+            "点击右上方【新建冷备对】，选择两块硬盘或两个文件夹。\n"
+            "建立后，可先检查文件是否齐全，再校验内容是否一致。"
         )
         self.empty_hint.setObjectName("Muted")
         self.empty_hint.setWordWrap(True)
-        layout.addWidget(self.empty_hint)
+        self.empty_hint.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.empty_hint, 1)
+        self.idle_space = QWidget()
+        layout.addWidget(self.idle_space, 1)
 
     # ------------------------------------------------------------------ #
     # 状态刷新
@@ -309,13 +404,16 @@ class PairTab(QWidget):
         has = bool(self._pairs)
         self.pair_combo.setVisible(has)
         self.info_card.setVisible(has)
+        self.actions_box.setVisible(has)
+        self.btn_remove.setVisible(has)
         self.btn_remove.setEnabled(has and not self._busy)
         self.btn_compare.setEnabled(has and not self._busy)
         self.btn_verify.setEnabled(has and not self._busy)
-        self.btn_changes.setEnabled(has and not self._busy)
+        self.btn_incremental.setEnabled(has and self._content_reference is not None and not self._busy)
         self.empty_hint.setVisible(not has)
-        self.diff_view.setVisible(has)
         if not has:
+            self.results_box.hide()
+            self.idle_space.hide()
             self._reset_cards()
             self.status_label.setText("")
             self.diff_view.clear()
@@ -337,43 +435,128 @@ class PairTab(QWidget):
     def _refresh_detail(self) -> None:
         pair = self.current_pair()
         if pair is None:
+            self._result_source, self._result_record = "", None
+            self._content_reference = None
             return
+        self._result_source, self._result_record = difftree.latest_result(self.store, pair.id)
+        self.btn_verify.setText("完整内容校验")
+        self.btn_incremental.setText("增量内容校验")
         self.lbl_pair_name.setText(pair.name)
         self.lbl_path_a.setText(pair.path_a)
         self.lbl_path_b.setText(pair.path_b)
+        for side, label in (("a", self.lbl_path_a), ("b", self.lbl_path_b)):
+            identity = getattr(pair, f"identity_{side}")
+            label.setToolTip(f"卷标：{identity.get('label') or '未绑定'}\n卷标识：{identity.get('volume') or '首次检查时确认'}")
         self._render_last_run()
         self._render_stored_cards(pair)
         self._load_tree(pair)
+        self._update_workflow()
+
+    def _update_workflow(self) -> None:
+        """根据已有记录解释下一步，并明确当前结果检查过的范围。"""
+        pair = self.current_pair()
+        if pair is None:
+            return
+        self._content_reference = verify.last_verify(self.store, pair.id, successful_only=True)
+        self.btn_incremental.setEnabled(self._content_reference is not None and not self._busy)
+        summary = self._result_record if self._result_source == "compare" else None
+        last = self._result_record if self._result_source == "verify" else None
+        has_result = bool(summary or last)
+        self.results_box.setVisible(has_result)
+        self.idle_space.setVisible(not has_result)
+        recommend_compare = not last
+        if last:
+            self.lbl_next.setText("补复制或修复后，可用【增量内容校验】确认；定期排查长期存放的数据问题，请使用【完整内容校验】。")
+            mode = "增量内容校验 · 其余沿用历史" if last.get("incremental") else "完整内容校验"
+            self.result_label.setText(f"当前展示：{mode} · {str(last['timestamp'])[:19]}")
+            runs = verify.recent_runs(self.store, pair.id, 2)
+        elif summary:
+            different = bool(summary.get("errors")) or any(summary.get("counts", {}).get(key) for key in ("only_a", "only_b", "size_diff", "mtime_diff"))
+            recommend_compare = different and self._content_reference is None
+            self.lbl_next.setText(
+                "结构比对发现差异。补复制后可进行内容校验；已有内容记录时用增量校验，无需重新读取全部旧文件。"
+                if different else "本次文件结构已一致，内容本次未校验。如需确认内容一致，可直接做【内容校验】。"
+            )
+            self.result_label.setText(f"当前展示：结构比对 · {str(summary['timestamp'])[:19]} · 文件内容本次未校验")
+            runs = self.store.recent_runs(pair.id, 2)
+        else:
+            self.lbl_next.setText("冷备对已建立。两种检查可独立运行：快速核对文件清单选【结构比对】，确认文件内容选【内容校验】。")
+            runs = []
+        self.btn_changes.setEnabled(len(runs) >= 2 and not self._busy)
+        self.btn_changes.setToolTip(
+            "对比最近两次同类检查的问题文件，查看新增和已解决的差异。"
+            if len(runs) >= 2 else "完成至少两次同类检查后，才能与上次结果对比。"
+        )
+        # 推荐动作只改变视觉强调，两个检查始终可直接运行，不强制执行顺序。
+        self._recommend_check(recommend_compare)
+        if not self._busy:
+            pending = []
+            for incremental, button in ((False, self.btn_verify), (True, self.btn_incremental)):
+                record = verify.pending_run(self.store, pair.id, incremental)
+                if record:
+                    button.setText("继续增量校验" if incremental else "继续完整校验")
+                    pending.append(f"{'增量' if incremental else '完整'}校验 {record['started']}，已保存 {record['saved_files']:,} 个文件")
+            if pending:
+                self.lbl_next.setText("发现未完成任务：" + "；".join(pending) + "。点击对应按钮选择继续或从头开始。")
+
+    def _recommend_check(self, structural: bool, incremental: bool | None = None) -> None:
+        """突出当前建议操作，暂停后可以把重点切换到继续校验。"""
+        use_incremental = self._content_reference is not None if incremental is None else incremental
+        for button, primary in (
+            (self.btn_compare, structural),
+            (self.btn_verify, not structural and not use_incremental),
+            (self.btn_incremental, not structural and use_incremental),
+        ):
+            name = "Primary" if primary else ""
+            if button.objectName() != name:
+                button.setObjectName(name)
+                button.style().unpolish(button)
+                button.style().polish(button)
+                button.update()
 
     def _render_stored_cards(self, pair: Pair) -> None:
-        """把库里最近一次运行的统计回填到六张卡片。
-
-        树和"上次运行"信息行在打开页面时都会回填，唯独卡片是空的——
-        用户会以为"没数据"，其实历史结果就在库里。
-        """
-        last = verify.last_verify(self.store, pair.id)
-        if last:
-            counts = last["counts"]
-            clean = not any(
-                counts.get(key) for key in ("only_a", "only_b", "size_diff", "mtime_diff", "content_diff")
-            )
-            self._set_cards(counts, clean)
-            return
-        summary = self.store.last_run(pair.id)
-        if summary:
-            counts = summary.get("counts", {})
-            clean = not any(
-                counts.get(key) for key in ("only_a", "only_b", "size_diff", "mtime_diff")
-            )
-            self._set_cards(counts, clean)
-        else:
+        """统计卡与当前文件树使用同一份最近完成记录。"""
+        if self._result_record is None:
             self._reset_cards()
+            self.status_label.clear()
+            return
+        counts = self._result_record.get("counts", {})
+        clean = not self._result_record.get("errors") and not self._result_record.get("error_count") and not any(counts.get(key) for key in CATEGORY_TEXT)
+        # 摘要也从当前记录重建，切换冷备对时不能残留另一对的检查结论。
+        self._render_result(counts, clean=clean, clean_text=None, content_checked=self._result_source == "verify")
+        if self._result_source == "verify":
+            record = self._result_record
+            resumed = record.get("resumed_files", 0) if record.get("incremental") else record.get("reused_files", 0)
+            inherited = max(0, record.get("reused_files", 0) - resumed)
+            scope = f"本次读取 {record.get('hashed_files', 0):,} 个 · 断点续跑 {resumed:,} 个 · 沿用历史 {inherited:,} 个（两侧合计）"
+            if record.get("incremental"):
+                conclusion = "增量校验未发现差异。" if clean else "增量校验仍有差异或读取异常，请查看明细。"
+                self.status_label.setText(conclusion + "\n" + scope + "；沿用历史的文件本次未重新读取。")
+            else:
+                self.status_label.setText(self.status_label.text() + "\n" + scope)
+            if record.get("removed_files"):
+                self.status_label.setText(self.status_label.text() + f" 原问题中有 {record['removed_files']:,} 项已从两侧移除，不计作内容修复。")
+            if record.get("error_count"):
+                self.status_label.setText(self.status_label.text() + f" 存在 {record['error_count']:,} 条读取或扫描异常，未完成的部分不能判为一致。")
+            self.status_label.setToolTip("\n".join(record.get("errors", [])))
+        elif self._result_record.get("errors"):
+            self.status_label.setText("结构扫描存在异常，不能确认文件齐全。请查看【检查说明】。")
+        self.status_label.setToolTip(verify.scope_text(self._result_record.get("scope", {}))
+                                     + "\n" + "\n".join(self._result_record.get("errors", [])))
 
     def _load_tree(self, pair: Pair) -> None:
         """把最近一次比对/校验的完整清单装进双树视图（只读 SQLite，不碰硬盘）。"""
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            root, source = difftree.load_latest(self.store, pair.id)
+            # 按本次刷新选中的记录直接加载，不能再独立优先选择旧的内容校验。
+            record = self._result_record
+            if record is None:
+                root, source = None, ""
+            elif self._result_source == "verify":
+                source = "增量内容校验" if record.get("incremental") else "完整内容校验"
+                root = difftree.load_verify(self.store, record["verify_run_id"])
+            else:
+                root, source = difftree.load_compare(self.store, record["run_id"]), "结构比对"
         except Exception:  # noqa: BLE001 - 库损坏时不能让整个页面挂掉
             root, source = None, ""
         finally:
@@ -382,7 +565,10 @@ class PairTab(QWidget):
         if root is None:
             self.diff_view.clear()
             return
-        self.diff_view.set_tree(root, pair.path_a, pair.path_b, source)
+        self.diff_view.set_tree(
+            root, pair.path_a, pair.path_b, source,
+            coverage_complete=not bool(self._result_record and (self._result_record.get("error_count") or self._result_record.get("errors"))),
+        )
 
     def _render_last_run(self) -> None:
         pair = self.current_pair()
@@ -397,28 +583,111 @@ class PairTab(QWidget):
                               ("size_diff", "大小不同"), ("mtime_diff", "时间不同")):
                 if counts.get(key, 0):
                     pieces.append(f"{text} {counts[key]:,}")
-            verdict = "完全一致" if len(pieces) == 1 else "有差异"
-            parts.append(f"结构比对：{summary['timestamp']} · {verdict}（{' / '.join(pieces)}）")
+            verdict = "结构一致" if len(pieces) == 1 else "有差异"
+            parts.append(f"结构比对：{str(summary['timestamp'])[:19]} · {verdict}（{' / '.join(pieces)}）")
         last = verify.last_verify(self.store, pair.id)
         if last:
             counts = last["counts"]
-            quick = "· 快速模式" if last.get("incremental") else ""
-            if counts.get("content_diff"):
+            quick = "· 增量校验" if last.get("incremental") else "· 完整校验"
+            if last.get("error_count"):
+                parts.append(f"内容校验：{str(last['timestamp'])[:19]}{quick} · 存在读取或扫描异常")
+            elif any(counts.get(key) for key in CATEGORY_TEXT):
+                # 缺失文件同样代表内容校验有差异，不能仅看指纹差异就宣称全部一致。
+                differences = " / ".join(f"{text} {counts[key]:,}" for key, text in CATEGORY_TEXT.items() if counts.get(key))
                 parts.append(
-                    f"内容校验：{last['timestamp']}{quick} · 发现 {counts['content_diff']:,} 个内容损坏嫌疑"
+                    f"内容校验：{str(last['timestamp'])[:19]}{quick} · 有差异（{differences}）"
                 )
             else:
                 hours = last.get("seconds", 0) / 3600
                 parts.append(
-                    f"内容校验：{last['timestamp']}{quick} · 内容全部一致"
+                    f"内容校验：{str(last['timestamp'])[:19]}{quick} · {'未发现差异，其余沿用历史' if last.get('incremental') else '内容全部一致'}"
                     f"（校验 {last.get('hashed_files', 0) + last.get('reused_files', 0):,} 个文件"
                     f"，用时 {hours:.1f} 小时）"
                 )
+            if last.get("last_full_timestamp"):
+                parts.append(f"最近完整校验：{str(last['last_full_timestamp'])[:19]}")
         self.lbl_last.setText(" · ".join(parts) if parts else "尚未比对过")
 
     # ------------------------------------------------------------------ #
     # 动作
     # ------------------------------------------------------------------ #
+    def _show_scope(self) -> None:
+        """主动排除不等于读取失败，详情按两类分开显示。"""
+        record = self._result_record or {}
+        box = QMessageBox(self)
+        box.setWindowTitle("检查范围与异常")
+        box.setText(verify.scope_text(record.get("scope", {})))
+        errors = record.get("errors", [])
+        box.setInformativeText(f"读取或扫描异常：{record.get('error_count', len(errors))} 条。"
+                               + ("展开详情查看路径和原因。" if errors else ""))
+        if errors:
+            box.setDetailedText("\n".join(errors))
+        if record.get("history_timestamp"):
+            box.setInformativeText(box.informativeText() + f"\n同侧历史指纹参照：{record['history_timestamp']}")
+        box.exec()
+
+    def _prepare_pair(self, callback: Any) -> None:
+        """身份探测在后台执行，旧盘符被占用时只寻找已绑定的原卷。"""
+        if self._busy:
+            return
+        pair = self.current_pair()
+        if pair is None:
+            return
+        self._activity_text = "确认硬盘连接…"
+        self._set_busy(True)
+
+        def resolve(control: Any, tell: Any) -> Any:
+            with IOClient(control, tell) as reader:
+                return reader.resolve(pair)
+
+        worker = VerifyWorker(resolve, self)
+        worker.progress_data.connect(self._on_verify_progress)
+        worker.succeeded.connect(lambda result: self._on_pair_ready(pair, result, callback))
+        worker.failed.connect(self._on_failed)
+        worker.paused.connect(self._on_verify_paused)
+        worker.finished.connect(worker.deleteLater)
+        self._worker = worker
+        worker.start()
+
+    def _on_pair_ready(self, pair: Pair, resolved: list[Any], callback: Any) -> None:
+        if not self.isEnabled():
+            return
+        self._set_busy(False)
+        first = not pair.identity_a or not pair.identity_b
+        moved = resolved[0][0] != pair.path_a or resolved[1][0] != pair.path_b
+        same_disk = bool(resolved[0][1].get("disk") and
+                         resolved[0][1]["disk"] == resolved[1][1].get("disk"))
+        if (resolved[0][1]["volume"], resolved[0][1]["relative"].lower()) == (
+                resolved[1][1]["volume"], resolved[1][1]["relative"].lower()):
+            self._warn("两侧实际指向同一个目录，无法作为冷备对进行检查。")
+            return
+        if first or moved or same_disk:
+            box = QMessageBox(self)
+            box.setWindowTitle("确认冷备硬盘")
+            box.setText("首次使用，请确认两侧硬盘与目录。" if first else
+                        "已找到原硬盘，请确认更新后的路径。" if moved else "两侧位于同一块物理硬盘。")
+            info = []
+            for side, (path, identity) in zip(("A", "B"), resolved):
+                old = getattr(pair, f"path_{side.lower()}")
+                info.append(f"{side}：{path}（卷标：{identity.get('label') or '无'}）"
+                            + (f"\n原路径：{old}" if path != old else ""))
+            if same_disk:
+                info.append("两侧不是独立硬盘备份，物理硬盘故障可能同时影响两份数据。")
+            box.setInformativeText("\n".join(info))
+            confirm = box.addButton("确认并继续", QMessageBox.AcceptRole)
+            cancel = box.addButton("取消", QMessageBox.RejectRole)
+            box.setDefaultButton(cancel)
+            box.exec()
+            if box.clickedButton() is not confirm:
+                return
+        try:
+            self.store.bind(pair, resolved)
+        except Exception as exc:
+            self._warn(f"保存硬盘身份失败：{exc}")
+            return
+        self._reload(select_id=pair.id)
+        callback(self.current_pair())
+
     def on_new(self) -> None:
         if self._busy:
             return
@@ -469,7 +738,7 @@ class PairTab(QWidget):
         error = ""
         try:
             # 数据来源与页面上正在看的树保持一致
-            if verify.last_verify(self.store, pair.id):
+            if self._result_source == "verify":
                 runs = verify.recent_runs(self.store, pair.id, 2)
                 source_text = "内容校验"
                 load = lambda rid: difftree.load_verify(self.store, rid)  # noqa: E731
@@ -509,19 +778,9 @@ class PairTab(QWidget):
 
     # -- 结构比对 --------------------------------------------------------- #
     def on_compare(self) -> None:
-        if self._busy:
-            return
-        pair = self.current_pair()
-        if pair is None:
-            return
-        missing = [label for label, path in (("A", pair.path_a), ("B", pair.path_b))
-                   if not os.path.isdir(path)]
-        if missing:
-            self._warn(
-                f"路径 {' 和 '.join(missing)} 当前无法访问（硬盘没接上？）。\n"
-                "接上后重新选择路径，或删除这个冷备对后重新创建。"
-            )
-            return
+        self._prepare_pair(self._start_compare)
+
+    def _start_compare(self, pair: Pair) -> None:
         box = QMessageBox(self)
         box.setWindowTitle("确认结构比对")
         box.setIcon(QMessageBox.Question)
@@ -542,11 +801,12 @@ class PairTab(QWidget):
         self._set_busy(True)
         self.status_label.setText("正在准备…")
         worker = VerifyWorker(
-            lambda control, tell: pairing.run_compare(self.store, pair, tell), self
+            lambda control, tell: pairing.run_compare(self.store, pair, tell, control), self
         )
         worker.progress_data.connect(self._on_text_progress)
         worker.succeeded.connect(self._on_compared)
         worker.failed.connect(self._on_failed)
+        worker.paused.connect(self._on_verify_paused)
         worker.finished.connect(worker.deleteLater)
         self._worker = worker
         worker.start()
@@ -559,54 +819,72 @@ class PairTab(QWidget):
 
     # -- 内容校验 --------------------------------------------------------- #
     def on_verify(self) -> None:
+        self._start_verify(incremental=False)
+
+    def on_incremental_verify(self) -> None:
+        self._start_verify(incremental=True)
+
+    def _start_verify(self, *, incremental: bool, pair: Pair | None = None) -> None:
+        """完整与增量共用执行流程，模式在开始前明确说明，避免沿用范围含糊。"""
         if self._busy:
             return
-        pair = self.current_pair()
         if pair is None:
+            self._prepare_pair(lambda ready: self._start_verify(incremental=incremental, pair=ready))
             return
-        missing = [label for label, path in (("A", pair.path_a), ("B", pair.path_b))
-                   if not os.path.isdir(path)]
-        if missing:
-            self._warn(
-                f"路径 {' 和 '.join(missing)} 当前无法访问（硬盘没接上？）。\n"
-                "接上后再开始校验。"
-            )
+        reference = verify.last_verify(self.store, pair.id, successful_only=True) if incremental else None
+        if incremental and reference is None:
+            self._warn("请先完成一次完整内容校验，再使用增量校验检查新增、变动和修复后的文件。")
             return
+        mode = "增量内容校验" if incremental else "完整内容校验"
+        resume = True
+        pending = verify.pending_run(self.store, pair.id, incremental)
+        if pending:
+            choice = QMessageBox(self)
+            choice.setWindowTitle("发现未完成校验")
+            choice.setText(f"{pending['started']} 的{mode}未完成，已保存 {pending['saved_files']:,} 个文件。")
+            choice.setInformativeText("继续会复查目录和元数据，重读未完成、失败及已变化文件；断点中已完成的文件不会重新读取内容。\n"
+                                      "如果任务已搁置较长时间，建议从头进行完整校验。")
+            carry = choice.addButton("继续上次任务", QMessageBox.AcceptRole)
+            fresh = choice.addButton("重新执行增量" if incremental else "从头完整校验", QMessageBox.ActionRole)
+            choice.addButton("取消", QMessageBox.RejectRole)
+            choice.exec()
+            if choice.clickedButton() not in (carry, fresh):
+                return
+            resume = choice.clickedButton() is carry
         box = QMessageBox(self)
-        box.setWindowTitle("确认内容校验")
+        box.setWindowTitle(f"确认{mode}")
         box.setIcon(QMessageBox.Question)
-        box.setText(f"即将逐个读取「{pair.name}」两侧的全部文件内容，计算 SHA-256 并比对：")
+        box.setText(f"即将对「{pair.name}」进行{mode}：")
+        scope = (
+            f"· 参照最近完成记录：{str(reference['timestamp'])[:19]}\n"
+            "· 重新扫描两侧全部文件清单\n"
+            "· 新增、任一侧变动及上次有问题的文件，强制重新读取两侧\n"
+            "· 其余匹配文件沿用历史指纹，本次不重新读取\n"
+            "· 用于补复制和修复后确认，不代替定期完整校验\n"
+            if reference else
+            "· 重新扫描两侧全部文件清单，读取全部文件内容\n"
+            "· 用于检查长期存放后出现的内容变化，耗时可能较长\n"
+        )
         box.setInformativeText(
             f"A：{pair.path_a}\nB：{pair.path_b}\n\n"
-            "· 只读取内容，不修改任何文件\n"
-            "· 每个文件都会重新读一遍：机械硬盘约 150~190 MB/s，\n"
-            "  4TB 数据约 6~8 小时（每侧），建议挂机过夜\n"
-            "· 中途暂停后继续时，已算好的部分会自动沿用\n"
-            "· 校验期间请勿断开硬盘、不要访问这些文件"
+            + scope + "· 支持同模式断点续跑，只读文件，不修改内容\n"
+            "· 校验期间请保持连接，不要修改或替换被检查的文件"
         )
-        quick = QCheckBox("快速模式：跳过大小和修改时间都没变的文件")
-        quick.setToolTip(
-            "勾选后速度快很多，但无法发现静默损坏——\n"
-            "文件损坏时大小和修改时间都不会变，跳过就等于没检查。\n"
-            "只有确定这些文件近期没人动过、只想快速看有没有漏同步时才用。"
-        )
-        box.setCheckBox(quick)
         confirm = box.addButton("开始校验", QMessageBox.AcceptRole)
         box.addButton("取消", QMessageBox.RejectRole)
         box.setDefaultButton(confirm)
         box.exec()
         if box.clickedButton() is not confirm:
             return
-        incremental = quick.isChecked()
-
-        self._activity_text = "内容校验 0%"
+        self._incremental_mode = incremental
+        self._activity_text = f"{mode} 0%"
         self._set_busy(True)
         self.progress_box.show()
         self.progress_bar.setValue(0)
         self.progress_label.setText("正在准备…")
         worker = VerifyWorker(
             lambda control, tell: verify.verify_pair(
-                self.store, pair, control, tell, incremental=incremental
+                self.store, pair, control, tell, incremental=incremental, resume=resume
             ),
             self,
         )
@@ -626,12 +904,26 @@ class PairTab(QWidget):
 
     def _on_verify_progress(self, info: dict[str, Any]) -> None:
         phase = info.get("phase")
-        if phase == "hash":
+        if phase == "stalled":
+            self.progress_label.setText(
+                f"{str(info.get('side', '')).upper()} 侧疑似无响应，已 {info.get('idle', 0)} 秒无进展；"
+                f"可暂停，持续 {STALL_TIMEOUT_SECONDS} 秒无进展将自动中断。\n{info.get('path', '')}"
+            )
+        elif phase in ("scan", "review"):
+            self.progress_bar.setRange(0, 0)
+            self.progress_label.setText(
+                f"正在{'结束复查' if phase == 'review' else '扫描'} {str(info.get('side', '')).upper()} 侧文件清单…")
+        elif phase == "io":
+            # 扫描或身份确认的进展也显示路径；哈希进展由后端转换为带速度的 hash 消息。
+            self.progress_label.setText(f"正在访问 {str(info.get('side', '')).upper()} 侧：{info.get('path', '')}")
+        elif phase == "hash":
+            self.progress_bar.setRange(0, 1000)
             total = info.get("total_bytes") or 0
             done = info.get("bytes") or 0
             ratio = done / total if total else 0
             self.progress_bar.setValue(int(ratio * 1000))
-            self.activity.emit(f"内容校验 {int(ratio * 100)}%")
+            mode = "增量内容校验" if self._incremental_mode else "完整内容校验"
+            self.activity.emit(f"{mode} {int(ratio * 100)}%")
             side = "A" if info.get("side") == "a" else "B"
             rate = info.get("rate") or 0
             eta = info.get("eta") or 0
@@ -652,34 +944,35 @@ class PairTab(QWidget):
     def _on_verified(self, result: VerifyResult) -> None:
         self._set_busy(False)
         self.progress_box.hide()
-        self._render_result(result.counts, clean=result.is_clean, clean_text=None)
+        # 使用已保存的新记录统一刷新统计、树和读取范围，历史报告保持原样。
         self._refresh_detail()
-        note = ""
-        if result.reused_files:
-            note = f"（断点续跑沿用 {result.reused_files:,} 个 · 本次实读 {result.hashed_files:,} 个）"
-        if result.incremental:
-            skipped = result.reused_files
-            note += f" · 快速模式跳过了 {skipped:,} 个未变动文件，这些文件本次没有被读取"
-        self.status_label.setText(
-            f"内容校验完成{note}。"
-            if not result.is_clean
-            else f"✔ 两侧所有文件内容完全一致{note}。"
-        )
 
     def _on_verify_paused(self) -> None:
+        preparing_or_scan = self._activity_text.startswith(("结构", "确认"))
         self._set_busy(False)
         self.progress_box.hide()
+        if preparing_or_scan:
+            self.status_label.setText("操作已停止。结构扫描可重新开始，之前的检查记录保留。")
+            return
         self.status_label.setText(
             "已暂停并保存进度。下次点【内容校验】会自动沿用这次已完成的文件，只读取剩余部分。"
         )
+        resume_button = self.btn_incremental if self._incremental_mode else self.btn_verify
+        resume_button.setText("继续增量校验" if self._incremental_mode else "继续完整校验")
+        self.lbl_next.setText("校验已暂停，进度已保存。请点击右侧对应模式的【继续校验】，读取剩余文件。")
+        self._recommend_check(False, incremental=self._incremental_mode)
 
     def _on_text_progress(self, message: str) -> None:
         self.status_label.setText(message)
+        self.progress_label.setText(message)
 
     def _on_failed(self, message: str) -> None:
         self._set_busy(False)
         self.progress_box.hide()
-        self.status_label.setText("")
+        self._refresh_detail()
+        self.status_label.setText("本次操作未完成，已保存的有效进度保留。当前展示的是之前的检查记录，不能代表本次结果。")
+        if not self.isEnabled():
+            return
         box = QMessageBox(self)
         box.setWindowTitle("操作失败")
         box.setIcon(QMessageBox.Warning)
@@ -691,10 +984,26 @@ class PairTab(QWidget):
         self._busy = busy
         self.btn_compare.setEnabled(not busy)
         self.btn_verify.setEnabled(not busy)
+        self.btn_incremental.setEnabled(not busy and self._content_reference is not None)
         self.btn_changes.setEnabled(not busy)
         self.btn_new.setEnabled(not busy)
         self.btn_remove.setEnabled(not busy)
         self.pair_combo.setEnabled(not busy)
+        if busy:
+            # 首次检查还没有结果区，运行进度必须独立展示，结构比对同样需要反馈。
+            structural = self._activity_text.startswith("结构比对")
+            self.lbl_next.setText("正在检查两侧文件，请保持硬盘连接；完成后将在下方展示结果。")
+            self.progress_bar.setRange(0, 0 if structural else 1000)
+            self.progress_label.setText("正在准备结构比对…" if structural else "正在准备内容校验…")
+            self.btn_pause.setVisible(True)
+            self.btn_pause.setText("停止扫描" if structural else "暂停并保存进度")
+            self.btn_pause.setEnabled(True)
+            self.progress_box.show()
+        else:
+            self.progress_box.hide()
+            self.btn_verify.setText("完整内容校验")
+            self.btn_incremental.setText("增量内容校验")
+            self._update_workflow()
         self.activity.emit(self._activity_text if busy else "")
 
     # ------------------------------------------------------------------ #
@@ -705,27 +1014,32 @@ class PairTab(QWidget):
         counts: dict[str, int],
         clean: bool,
         clean_text: str | None,
+        content_checked: bool = False,
     ) -> None:
-        self._set_cards(counts, clean)
+        self._set_cards(counts, clean, content_checked=content_checked)
 
         if clean:
             self.status_label.setText(
                 clean_text
-                or f"✔ 两侧结构完全一致（{counts.get('same', 0):,} 个文件）。"
-                "注意：结构一致不等于内容完好，文件是否损坏请点【内容校验】。"
+                or (
+                    f"两侧文件内容一致（{counts.get('same', 0):,} 个文件）。"
+                    if content_checked else
+                    f"两侧文件结构一致（{counts.get('same', 0):,} 个文件）；内容尚未校验，建议继续做【内容校验】。"
+                )
             )
         else:
             bits = [f"{text} {counts.get(key, 0):,}"
                     for key, text in CATEGORY_TEXT.items()
                     if counts.get(key)]
             same = counts.get("same", 0)
+            match_scope = "内容一致" if content_checked else "路径和大小匹配"
             self.status_label.setText(
-                f"发现差异：{' · '.join(bits)}（其余 {same:,} 个完全一致）。"
+                (f"发现差异：{' · '.join(bits)}（其余 {same:,} 个{match_scope}）。" if bits else "存在读取或扫描异常，未能完整确认内容。") +
                 "差异已按目录结构列在下面：标红的文件就是问题项，"
                 "鼠标悬停或点击可看两侧大小、时间和指纹。"
             )
 
-    def _set_cards(self, counts: dict[str, int], clean: bool) -> None:
+    def _set_cards(self, counts: dict[str, int], clean: bool, *, content_checked: bool = False) -> None:
         self.card_same.set_value(f"{counts.get('same', 0):,}",
                                  theme.OK if clean else None)
         self.card_only_a.set_value(f"{counts.get('only_a', 0):,}",
@@ -734,7 +1048,7 @@ class PairTab(QWidget):
                                    theme.WARN if counts.get("only_b") else None)
         self.card_size.set_value(f"{counts.get('size_diff', 0):,}",
                                  theme.CRIT if counts.get("size_diff") else None)
-        self.card_content.set_value(f"{counts.get('content_diff', 0):,}",
+        self.card_content.set_value(f"{counts.get('content_diff', 0):,}" if content_checked else "未校验",
                                     theme.CRIT if counts.get("content_diff") else None)
 
     def _warn(self, message: str) -> None:

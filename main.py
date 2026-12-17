@@ -13,13 +13,6 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtGui import QFont
-from PySide6.QtWidgets import QApplication
-
-from app.ui import theme
-from app.ui.main_window import MainWindow
-
-
 def _error_log_path() -> Path:
     """只用标准库定位日志，保证 PySide6 / app 导入失败时也能落盘。"""
     return Path(__file__).resolve().parent / "data" / "logs" / "error.log"
@@ -60,6 +53,12 @@ _install_excepthook()
 
 
 def main() -> int:
+    # 磁盘读取子进程只需标准库，避免启动子进程时加载整套界面与图形资源。
+    from PySide6.QtGui import QFont
+    from PySide6.QtWidgets import QApplication
+    from app.ui import theme
+    from app.ui.main_window import MainWindow
+
     app = QApplication(sys.argv)
     app.setApplicationName("DiskSentinel")
     app.setApplicationDisplayName("磁盘哨兵")
@@ -76,4 +75,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # Windows 子进程执行磁盘读取；打包后也必须先识别子进程入口。
+    from multiprocessing import freeze_support
+    freeze_support()
     sys.exit(main())
