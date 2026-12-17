@@ -66,6 +66,8 @@ class Report:
     trends: list[str] = field(default_factory=list)
     advice: list[str] = field(default_factory=list)
     meta: list[str] = field(default_factory=list)
+    # 正常读数也提供可核对的依据；缺失指标不补零，也不据此判正常。
+    readings: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def level_text(self) -> str:
@@ -75,6 +77,10 @@ class Report:
     def text(self) -> str:
         """纯文本版，方便整段复制给别人或大模型。"""
         lines = [f"硬盘健康报告", f"结论：{self.headline}", f"建议行动：{self.action}", ""]
+        if self.readings:
+            lines.append("关键指标（本次已读取）")
+            lines.extend(f"- {label}：{value}" for label, value in self.readings)
+            lines.append("")
         if self.basis:
             lines.append("一、判断依据")
             lines.extend(f"- {b.label}：{b.value}。{b.why}" for b in self.basis)
@@ -119,6 +125,9 @@ class Report:
         meta = "；".join(esc(m) for m in self.meta)
 
         sections = []
+        if self.readings:
+            readings_html = "".join(f"<li>{esc(label)}：{esc(value)}</li>" for label, value in self.readings)
+            sections.append(f"<h2>关键指标（本次已读取）</h2><ul>{readings_html}</ul>")
         if basis_html:
             sections.append(f"<h2>一、判断依据</h2><ul class='basis'>{basis_html}</ul>")
         if trends_html:
@@ -234,6 +243,8 @@ def assessment_gaps(current: dict[str, Any], raw: dict[str, Any] | None) -> list
     """检查判断健康所需的数据，缺失值不能被当作正常的零值。"""
     if raw is None:
         return ["原始 SMART 数据缺失，无法核实本次数据完整性。"]
+    if int(_num(current, "exit_status") or 0) & 0x03:
+        return ["本次 SMART 读取失败，不能将残留字段当作完整健康数据。"]
     support = raw.get("smart_support") or {}
     if support.get("available") is False:
         return ["设备未提供 SMART 支持，无法完成健康判断。"]
@@ -322,9 +333,10 @@ def build(
 
     # 1) 固件自己的判定最优先 ------------------------------------------------
     severity = str(current.get("severity") or "")
-    if severity == "error" or (raw is not None and (raw.get("smart_status") or {}).get("passed") is False):
+    rc = int(_num(current, "exit_status") or 0)
+    if severity == "error" or rc & 0x08 or (raw is not None and (raw.get("smart_status") or {}).get("passed") is False):
         add(
-            "硬盘自检结果",
+            "固件 SMART 健康状态",
             "失败",
             "这是硬盘固件自己给出的结论，说明它认为自身已不可靠，优先级高于任何单项指标。",
             "crit",
@@ -332,7 +344,6 @@ def build(
     elif severity == "warning":
         add("固件健康提示", "存在异常", "采集结果报告了属性阈值异常，需要结合下方指标复查。", "warn")
     # 退出码分别表示当前阈值异常、历史阈值异常、错误日志和自检失败，不能漏掉。
-    rc = int(_num(current, "exit_status") or 0)
     if rc & 0x10:
         add("当前属性阈值", "达到预失效阈值", "至少一项预失效属性当前已达到厂商阈值。", "crit")
     if rc & 0x20:
@@ -374,10 +385,19 @@ def build(
             add("历史自检失败", "已被后续成功长自检覆盖", "历史失败仍保留供追溯，当前没有据此判为正在失败。", "info")
     warning = _num(current, "critical_warning")
     if warning:
+        # NVMe 告警为位图，逐项解释已有原始值，不把所有非零值说成同一种故障。
+        warning_bits = (
+            (0x01, "备用容量低于设备阈值"), (0x02, "温度超出设备阈值"),
+            (0x04, "介质或内部错误导致可靠性下降"), (0x08, "介质已进入只读模式"),
+            (0x10, "易失性内存备份装置故障"), (0x20, "持久内存区域只读或不可靠"),
+        )
+        reasons = [text for bit, text in warning_bits if int(warning) & bit]
+        if int(warning) & ~0x3F:
+            reasons.append("含未识别告警位，请核对原始日志")
         add(
             "NVMe 严重告警标志",
-            str(int(warning)),
-            "控制器在报告可用备用块耗尽、可靠性下降或已进入只读模式等状态。",
+            f"0x{int(warning):02X}",
+            "；".join(reasons) + "。",
             "crit",
         )
 
@@ -395,11 +415,15 @@ def build(
             continue
         first_row = _first_nonzero(history, key)
         since = f"，最早出现在 {_nice_date(first_row)} 的检测" if first_row else ""
+        explanation = {
+            "pending_sectors": "存在待重新评估的扇区，相关位置曾读取不稳定，可能影响数据访问。",
+            "uncorrectable_sectors": "设备记录了离线扫描中的不可校正扇区，需要核实受影响的数据。",
+            "media_errors": "这是累计的介质与数据完整性错误次数，不等于当前不可读扇区数，也不能直接定位损坏文件。",
+        }[key]
         add(
             BAD_SECTOR_KEYS[key],
             _fmt(key, value),
-            f"这些扇区目前读不出来，硬盘还没决定是否用备用扇区顶替{since}。"
-            "已写入的文件可能已经损坏，并且数量可能继续增加。",
+            f"{explanation}{since}。请优先确认备份，并结合文件校验和后续变化复核。",
             "crit",
         )
 
@@ -489,11 +513,15 @@ def build(
             )
 
     spare = _num(current, "available_spare")
-    if spare is not None and spare < SPARE_WARN:
+    # 原始 NVMe 日志已包含厂商阈值，优先采用；旧快照缺失时才使用现有默认值。
+    threshold = _num((raw or {}).get("nvme_smart_health_information_log"), "available_spare_threshold")
+    threshold = threshold if threshold is not None and 0 <= threshold <= 100 else None
+    spare_limit = threshold if threshold is not None else SPARE_WARN
+    if spare is not None and spare < spare_limit:
         add(
             "可用备用块",
             f"{int(spare)}%",
-            "备用块所剩不多，坏块继续出现时可能无处顶替，写入性能也会下降。",
+            f"低于{'设备上报' if threshold is not None else '程序默认'}阈值 {spare_limit:g}%，需要确认备份并关注可靠性。",
             "warn",
         )
 
@@ -523,11 +551,24 @@ def build(
     if gaps and level not in ("warn", "crit"):
         level = "unknown"
     headline, action = _verdict(level, is_ssd=is_ssd)
+    # 传输或散热问题与介质风险分别给建议，不将线缆问题直接解释为盘体损坏。
+    active = [item for item in basis if item.level in ("warn", "crit")]
+    if active and all(item.label in ("接口 CRC 错误", "工作温度") for item in active):
+        headline = "发现接口或散热方面的异常，需要检查运行条件。"
+        action = "确认重要数据已有备份，检查异常对应的连接或散热条件，处理后重新检测并观察变化。"
+    basis.sort(key=lambda item: LEVEL_ORDER.get(item.level, 0), reverse=True)
 
     report = Report(level=level, headline=headline, action=action, basis=basis)
     report.trends = _trend_lines(history, current, previous)
     report.advice = _advice(level, basis)
     report.meta = _meta(history, raw, model)
+    report.readings = [
+        (normalize.label_of(key), _fmt(key, value))
+        for key in ("temperature", "power_on_hours", "reallocated_sectors", "pending_sectors",
+                    "uncorrectable_sectors", "media_errors", "crc_errors", "life_used",
+                    "ssd_life_left", "available_spare")
+        if (value := _num(current, key)) is not None
+    ]
     return report
 
 
@@ -544,7 +585,7 @@ def _verdict(level: str, is_ssd: bool | None = None) -> tuple[str, str]:
         )
     if level == "warn":
         return (
-            "这块硬盘出现需要留意的迹象，目前还能正常使用。",
+            "这块硬盘出现需要处理的风险，请结合依据确认备份和后续使用安排。",
             "建议一周内补一份备份，并缩短检测间隔（比如每周一次），看相关计数是否继续增长。",
         )
     if level == "info":
@@ -579,14 +620,18 @@ def _trend_lines(
     temps = [t for t in (_num(row, "temperature") for row in history) if t is not None]
     if len(temps) >= 2:
         low, high = min(temps), max(temps)
-        if high - low < 3:
+        if high >= TEMPERATURE_WARN:
+            out.append(f"已记录温度范围为 {int(low)}~{int(high)} °C，曾达到程序高温提示范围，需结合当时负载和散热情况复核。")
+        elif high - low < 3:
             out.append(f"温度很稳定，全部记录都在 {int(low)}~{int(high)} °C 之间。")
         elif temps[-1] > sum(temps[:-1]) / len(temps[:-1]) + 3:
             out.append(
                 f"温度在 {int(low)}~{int(high)} °C 之间，最近一次 {int(temps[-1])} °C 高于以往平均，留意散热。"
             )
         else:
-            out.append(f"温度在 {int(low)}~{int(high)} °C 之间波动，属于正常范围。")
+            out.append(f"已记录温度在 {int(low)}~{int(high)} °C 之间波动，未达到程序高温提示阈值。")
+        if _num(current, "temperature") is None:
+            out.append("本次未读取温度，上述范围只包含历史中实际记录的温度。")
 
     # 坏道类计数
     bad_keys = [k for k in BAD_SECTOR_KEYS if any((_num(r, k) or 0) > 0 for r in history)]
@@ -603,12 +648,15 @@ def _trend_lines(
                 else "从首次记录起"
             )
             label = BAD_SECTOR_KEYS[key]
-            if values[-1] == values[0]:
+            if all(value == values[0] for value in values):
                 out.append(f"{label}{first_text}一直是 {int(values[-1])}，没有再增加。")
             else:
                 out.append(
-                    f"{label}在记录范围内从 {int(values[0])} 变化为 {int(values[-1])}，请结合最近增长记录判断。"
+                    f"{label}在记录范围内从 {int(values[0])} 变化为 {int(values[-1])}"
+                    f"（期间最高 {int(max(values))}），请结合最近增长记录判断。"
                 )
+            if _num(current, key) is None:
+                out.append(f"本次未读取{label}，上述记录不能代表本次计数。")
 
     # 通电时间
     hours_now = _num(current, "power_on_hours")
@@ -634,7 +682,7 @@ def _trend_lines(
     life_now = _num(current, "life_used")
     life_prev = _num(previous, "life_used")
     if life_now is not None and life_prev is not None and life_now > life_prev:
-        out.append(f"寿命消耗从 {int(life_prev)}% 上升到 {int(life_now)}%，磨损在正常推进。")
+        out.append(f"寿命消耗估算从 {int(life_prev)}% 上升到 {int(life_now)}%；该比例不能换算为剩余可用年限。")
 
     return out
 
@@ -642,8 +690,12 @@ def _trend_lines(
 def _advice(level: str, basis: list[Basis]) -> list[str]:
     labels = {b.label for b in basis}
     out: list[str] = []
+    active = [item for item in basis if item.level in ("warn", "crit")]
+    environmental_only = bool(active) and all(item.label in ("接口 CRC 错误", "工作温度") for item in active)
 
-    if level == "unknown":
+    if environmental_only:
+        out.append("先确认重要数据已有独立备份，处理接口或散热异常后重新检测，观察相关指标是否改善。")
+    elif level == "unknown":
         out.append("先确认能否读取有效的 SMART 健康数据；数据缺失不能当作硬盘正常。")
     elif level == "crit":
         out.append("立刻在另一块硬盘上保留一份完整备份，备份完成前不要动这块盘上的数据。")
@@ -660,7 +712,7 @@ def _advice(level: str, basis: list[Basis]) -> list[str]:
     if "工作温度" in labels:
         out.append("改善散热：清理机箱灰尘、补齐风道，必要时给硬盘加装散热片。")
     if "寿命消耗" in labels or "可用备用块" in labels:
-        out.append("开始规划替换：把这块盘降级为临时盘，别再存放唯一副本。")
+        out.append("持续关注寿命估算与备用块变化；达到设备阈值或持续恶化时安排替换，重要数据保留独立副本。")
     return out
 
 
@@ -668,6 +720,12 @@ def _meta(history: list[dict[str, Any]], raw: dict[str, Any] | None, model: str)
     parts: list[str] = []
     if model:
         parts.append(f"对象：{model}")
+    if raw:
+        if raw.get("serial_number"):
+            parts.append(f"序列号：{raw['serial_number']}")
+        capacity = _num(raw.get("user_capacity"), "bytes")
+        if capacity:
+            parts.append(f"容量：{_fmt_bytes(capacity)}")
     parts.append(f"基于 {len(history)} 次 SMART 快照")
     if history:
         parts.append(f"本次检测时间：{_when(history[-1])}")
@@ -679,4 +737,5 @@ def _meta(history: list[dict[str, Any]], raw: dict[str, Any] | None, model: str)
     if written:
         parts.append(f"累计主机写入 {_fmt_bytes(written)}")
     parts.append("结论由本程序根据指标与趋势规则生成，未使用大模型")
+    parts.append("报告反映所选快照中的 SMART 状态，不预测剩余年限；未检查文件内容，也不能替代独立备份和文件校验")
     return parts

@@ -47,6 +47,7 @@ from ..store import Store
 from . import theme
 from .common import StyledComboBox
 from .recycle_bin import RecycleBinDialog
+from .health_report import OverallHealthReport, report_html
 
 pg.setConfigOptions(antialias=True, background="#ffffff", foreground="#6b7280")
 
@@ -205,6 +206,7 @@ class MainWindow(QMainWindow):
         self._operation = ""
         self._active_collect_identity: str | None = None
         self._view_snapshot_id: str | None = None
+        self._overall_report_open = False
         # 保留线程直到 finished，关闭窗口时异步等待，避免销毁仍在运行的 QThread。
         self._health_workers: set[Worker] = set()
         self._closing_workers: set[QThread] = set()
@@ -414,7 +416,13 @@ class MainWindow(QMainWindow):
         self.left_hint.setObjectName("Faint")
         self.left_hint.setContentsMargins(6, 0, 0, 0)
         self.left_hint.setWordWrap(True)
-        layout.addWidget(self.left_hint)
+        footer = QHBoxLayout()
+        footer.addWidget(self.left_hint, 1)
+        self.btn_overall_report = QPushButton("整体报告")
+        self.btn_overall_report.setToolTip("汇总所有已接入和历史硬盘的最近报告，不触发检测")
+        self.btn_overall_report.clicked.connect(self._show_overall_report)
+        footer.addWidget(self.btn_overall_report)
+        layout.addLayout(footer)
         return panel
 
     def _build_right_panel(self) -> QWidget:
@@ -422,6 +430,12 @@ class MainWindow(QMainWindow):
         panel_layout = QVBoxLayout(panel)
         panel_layout.setContentsMargins(0, 0, 0, 0)
         panel_layout.setSpacing(8)
+
+        self.overall_report = OverallHealthReport()
+        self.overall_report.disk_requested.connect(self._select_report_disk)
+        self.overall_report.refresh_requested.connect(self._show_overall_report)
+        self.overall_report.hide()
+        panel_layout.addWidget(self.overall_report, 1)
 
         # 未选中硬盘时只显示居中占位，不渲染一堆空 tab
         self.placeholder = QLabel(
@@ -525,6 +539,81 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.tab_raw, "原始数据")
         panel_layout.addWidget(self.tabs, 1)
         return panel
+
+    def _show_overall_report(self) -> None:
+        """汇总左侧已经识别出的设备与档案，仅读取各盘最近的已保存快照。"""
+        if self._busy or self._close_pending:
+            return
+        entries = self.store.disks()
+        records = []
+        for device, key in self._rows:
+            if device is None and key is None:
+                continue  # 左侧分组标题不是硬盘。
+            entry = entries.get(key or "", {})
+            model = (device.model or device.name) if device else entry.get("model") or "未知型号"
+            serial = device.serial if device else str(entry.get("serial") or "")
+            error = (self._collection_errors.get(device.identity) or device.error) if device else ""
+            if device and not device.reachable and not error:
+                error = "设备当前不可访问"
+            history = []
+            raw = None
+            try:
+                history = self.store.history(key) if key else []
+                if history:
+                    raw = self.store.load_raw(key, str(history[-1].get("snapshot_id")))
+                rep = report.build(history, raw, model=model, is_ssd=device.is_ssd if device else None)
+            except (OSError, ValueError, TypeError) as exc:
+                # 某个档案损坏不能阻止其他硬盘的报告显示，也不能借用别盘的结论。
+                error = str(exc)
+                rep = report.build([], model=model)
+                rep.headline = "该硬盘的历史数据未能完整读取，暂时无法汇总。"
+            timestamp = str(history[-1].get("timestamp") or "") if history else ""
+            age_days = None
+            if timestamp:
+                try:
+                    recorded = datetime.fromisoformat(timestamp)
+                    age_days = max(0, (datetime.now(recorded.tzinfo) - recorded).days)
+                except ValueError:
+                    pass
+            checked = bool(device and device.identity in self._checked_this_session and not error)
+            status = ("已接入 · 读取失败" if error else "已接入 · 本次已检测" if checked else
+                      "已接入 · 本次未完成有效检测") if device else "未接入 · 仅历史记录"
+            records.append({
+                "token": f"live:{device.identity}" if device else f"saved:{key}",
+                "model": model, "serial": serial,
+                "capacity": device.capacity_text if device else _capacity_text(entry.get("capacity_bytes", 0)),
+                "location": (device.letters_text or device.name) if device else "当前未接入",
+                "online": device is not None, "checked": checked, "status": status,
+                "timestamp": timestamp.replace("T", " "), "count": len(history),
+                "age_days": age_days, "error": error, "report": rep,
+            })
+        scan_note = f"最近扫描失败：{self._scan_error}" if self._scan_error else (
+            "尚未完成本次硬盘扫描，接入状态可能不完整。" if not self._scan_completed else "")
+        self.overall_report.set_records(records, scan_note)
+        self._overall_report_open = True
+        for widget in (self.placeholder, self.scan_state, self.offline_notice, self.record_bar, self.tabs):
+            widget.hide()
+        self.overall_report.show()
+
+    def _select_report_disk(self, token: str) -> None:
+        """报告导航复用左侧的设备身份，直接查看报告，不附带触发首次检测。"""
+        if self._busy or self._close_pending:
+            return
+        for row, (device, key) in enumerate(self._rows):
+            if device is None and key is None:
+                continue
+            current = f"live:{device.identity}" if device else f"saved:{key}"
+            if current != token:
+                continue
+            self._suppress_select = True
+            self.disk_list.setCurrentRow(row)
+            self._suppress_select = False
+            self._user_pick = False
+            self._apply_selection(device, key)
+            self.tabs.setCurrentWidget(self.tab_report)
+            return
+        self.statusBar().showMessage("该硬盘的列表状态已经变化，请重新扫描或刷新报告。", 5000)
+        self._show_overall_report()
 
     def _build_overview_tab(self) -> QWidget:
         page = QWidget()
@@ -1137,6 +1226,7 @@ class MainWindow(QMainWindow):
         self.btn_collect.setEnabled(not busy and self.current_device is not None and self.current_device.reachable)
         # 操作期间固定当前选择，避免连续点选导致检测结果与选中硬盘错位。
         self.disk_list.setEnabled(not busy)
+        self.btn_overall_report.setEnabled(not busy)
         self.health_snapshot_combo.setEnabled(not busy and self.health_snapshot_combo.count() > 0)
         if message:
             self.statusBar().showMessage(message)
@@ -1372,6 +1462,8 @@ class MainWindow(QMainWindow):
         self.btn_scan.setText("扫描中…" if scanning else "扫描硬盘")
         self.btn_scan.setEnabled(not scanning)
         if scanning:
+            self._overall_report_open = False
+            self.overall_report.hide()
             self.record_bar.hide()
             self.placeholder.hide()
             self.tabs.hide()
@@ -1478,6 +1570,8 @@ class MainWindow(QMainWindow):
             self._start_collect(confirm=False)
 
     def _apply_selection(self, device: DiskDevice | None, key: str | None) -> None:
+        self._overall_report_open = False
+        self.overall_report.hide()
         self.current_device = device
         self.current_key = key
         self._view_snapshot_id = None
@@ -1672,6 +1766,9 @@ class MainWindow(QMainWindow):
         self.record_status.setStyleSheet(f"color:{color};")
 
     def _refresh_detail(self) -> None:
+        if self._overall_report_open:
+            self._show_overall_report()
+            return
         device = self.current_device
         key = self.current_key
 
@@ -1920,80 +2017,9 @@ class MainWindow(QMainWindow):
         self.lbl_verdict_action.setText(rep.action)
 
     def _render_report(self, rep: report.Report) -> None:
-        """健康报告页签：结论 → 依据 → 趋势 → 建议，全部是给人看的话。"""
-        color = theme.LEVEL_COLORS.get(rep.level, theme.INFO)
-        chunks: list[str] = []
-
-        def section(title: str) -> str:
-            return (
-                f'<div style="font-size:13px; font-weight:600; color:{theme.TEXT};'
-                f' margin:18px 0 6px 0;">{title}</div>'
-            )
-
-        # 结论
-        chunks.append(
-            '<div style="border-left:3px solid %s; padding-left:12px; margin-bottom:4px;">'
-            '<div style="font-size:12px; font-weight:600; color:%s;">%s</div>'
-            '<div style="font-size:15px; font-weight:600; margin-top:4px;">%s</div>'
-            '<div style="font-size:12px; color:%s; margin-top:6px;">建议行动：%s</div>'
-            "</div>"
-            % (color, color, rep.level_text, rep.headline, theme.TEXT_MUTED, rep.action)
-        )
-
-        if rep.basis:
-            chunks.append(section("判断依据"))
-            for item in rep.basis:
-                item_color = theme.LEVEL_COLORS.get(item.level, theme.INFO)
-                chunks.append(
-                    f'<div style="margin:0 0 8px 0;">'
-                    f'<span style="color:{item_color}; font-weight:600;">{item.label}</span>'
-                    f'<span style="color:{theme.TEXT};">：{item.value}</span>'
-                    f'<div style="color:{theme.TEXT_MUTED}; font-size:12px; margin-top:2px;'
-                    f' line-height:150%;">{item.why}</div></div>'
-                )
-        else:
-            chunks.append(section("判断依据"))
-            # 无记录或数据不足时不能沿用正常报告的说明。
-            empty_basis = (
-                "本次检测的所有已读取关键指标都在正常范围内，没有需要单独说明的项目。"
-                if rep.level == "ok" else "尚无足够的健康判断依据，请先完成有效检测。"
-            )
-            chunks.append(
-                f'<div style="color:{theme.TEXT_MUTED}; font-size:12px;">'
-                f"{empty_basis}</div>"
-            )
-
-        if rep.trends:
-            chunks.append(section("趋势观察"))
-            for line in rep.trends:
-                chunks.append(
-                    f'<div style="color:{theme.TEXT_MUTED}; font-size:12px; margin-bottom:5px;'
-                    f' line-height:150%;">· {line}</div>'
-                )
-
-        if rep.advice:
-            chunks.append(section("建议"))
-            for index, line in enumerate(rep.advice, 1):
-                chunks.append(
-                    f'<div style="font-size:12px; margin-bottom:5px; line-height:150%;">'
-                    f'{index}. {line}</div>'
-                )
-
-        if rep.meta:
-            chunks.append(
-                f'<div style="color:{theme.TEXT_FAINT}; font-size:11px; margin-top:18px;'
-                f' border-top:1px solid {theme.BORDER}; padding-top:8px; line-height:150%;">'
-                + "<br>".join(rep.meta)
-                + "</div>"
-            )
-
-        html = (
-            f'<div style="font-family:\'Microsoft YaHei UI\',sans-serif; font-size:14px; color:{theme.TEXT};">'
-            + "".join(chunks)
-            + "</div>"
-        )
-        self.report_view.setHtml(html)
-        self.report_hint.setText("报告由本程序按指标与趋势规则生成，可直接复制")
+        """单盘与整体报告复用同一呈现，确保依据、关键读数和结论一致。"""
+        self.report_view.setHtml(report_html(rep))
+        self.report_hint.setText("基于所选检测记录；可复制或导出，未检查文件内容")
 
     def _fill_metric_combo(self, history: list[dict[str, Any]]) -> None:
         keys = [
