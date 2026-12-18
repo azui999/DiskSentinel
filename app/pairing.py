@@ -22,18 +22,10 @@ from typing import Any, Callable
 
 from .paths import data_dir
 from .runtime_log import get_logger
+from .file_io import EXCLUDED_DIRS, is_excluded_directory, volume_identity
 
-# NTFS 大小写不敏感；这些名字无论大小写一律跳过
-DEFAULT_EXCLUDE = {
-    "$recycle.bin",
-    "system volume information",
-    "$windows.~ws",
-    "$windows.~bt",
-    "$av_",
-    "config.msi",
-    "msocache",
-    "recovery",
-}
+# 兼容既有导入；是否排除还须由统一规则核实卷内位置及系统属性。
+DEFAULT_EXCLUDE = EXCLUDED_DIRS
 
 ProgressFn = Callable[[str], None]
 
@@ -442,6 +434,9 @@ def _scan_into(
     root_path = os.path.abspath(root)
     if not os.path.isdir(root_path):
         raise PairError(f"无法访问：{root_path}")
+    mount = volume_identity(root_path)["mount"]
+    if is_excluded_directory(root_path, os.stat(root_path, follow_symlinks=False), mount):
+        raise PairError("所选根目录属于系统排除范围，请选择普通数据目录。")
 
     started = time.perf_counter()
     files = total_bytes = 0
@@ -470,14 +465,14 @@ def _scan_into(
             try:
                 for entry in it:
                     try:
-                        if entry.is_symlink():
+                        stat = entry.stat(follow_symlinks=False)
+                        if entry.is_symlink() or getattr(stat, "st_reparse_tag", 0) in (0xA0000003, 0xA000000C):
                             continue
                         if entry.is_dir(follow_symlinks=False):
-                            if entry.name.lower() in DEFAULT_EXCLUDE:
+                            if is_excluded_directory(entry.path, stat, mount):
                                 continue
                             stack.append(entry.path)
                             continue
-                        stat = entry.stat(follow_symlinks=False)
                     except OSError as exc:
                         skipped.append(f"{entry.path}\t{exc.strerror or exc}")
                         continue

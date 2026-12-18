@@ -16,6 +16,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -28,9 +30,10 @@ from ..pairing import CompareResult, Pair, PairStore
 from ..verify import VerifyResult
 from ..file_io import IOClient, STALL_TIMEOUT_SECONDS
 from ..runtime_log import get_logger
+from ..history_details import issue_changes, result_tree
 from . import theme
 from .changes_dialog import ChangesDialog
-from .common import CountCard, StyledComboBox, TaskWorker, fmt_size as _fmt_size
+from .common import BackgroundTasks, CountCard, StyledComboBox, TaskWorker, fmt_size as _fmt_size
 from .diff_trees import DiffTrees
 
 
@@ -144,6 +147,13 @@ class PairTab(QWidget):
         self._incremental_mode = False
         # 身份准备时在后台统计断点；点击开始时不在界面线程遍历缓存清单。
         self._prepared_pending: dict[bool, Any] = {}
+        # 后台一次读取的摘要、断点及最近记录供全部展示逻辑复用，避免主线程再次查库。
+        self._detail_loader = BackgroundTasks(self)
+        self._changes_loader = BackgroundTasks(self)
+        self._recent_result_runs: list[dict[str, Any]] = []
+        self._stored_compare: dict[str, Any] | None = None
+        self._stored_verify: dict[str, Any] | None = None
+        self._detail_loading = False
         self._build_ui()
         self._reload()
 
@@ -337,8 +347,9 @@ class PairTab(QWidget):
         self.card_content = CountCard(
             "内容不同", "大小相同但 SHA-256 指纹不同，说明两侧内容不一致；需要进一步核实哪一份正确。"
         )
+        self.card_history_missing = CountCard("历史两侧缺失", "历史路径本次两侧均未找到；删除或改名不等于内容修复。")
         for card in (self.card_same, self.card_only_a, self.card_only_b,
-                     self.card_size, self.card_content):
+                     self.card_size, self.card_content, self.card_history_missing):
             cards.addWidget(card, 1)
         results_layout.addLayout(cards)
 
@@ -368,6 +379,12 @@ class PairTab(QWidget):
         self.status_label.setObjectName("Faint")
         self.status_label.setWordWrap(True)
         results_layout.addWidget(self.status_label)
+        # 只接纳逐项核实的历史变化，不批量重建整个冷备对的参照。
+        self.btn_accept_history = QPushButton("确认历史内容变化…")
+        self.btn_accept_history.setToolTip("勾选已核实的文件，将所选记录中的一致版本作为后续参照；不会修改文件或过去的检查结果。")
+        self.btn_accept_history.clicked.connect(self.on_accept_history)
+        self.btn_accept_history.hide()
+        results_layout.addWidget(self.btn_accept_history, 0, Qt.AlignLeft)
 
         # 差异明细：左右两棵对齐的文件树（同步滚动），问题文件标红
         self.diff_view = DiffTrees()
@@ -426,9 +443,9 @@ class PairTab(QWidget):
         self.actions_box.setVisible(has)
         self.btn_remove.setVisible(has)
         self.btn_remove.setEnabled(has and not self._busy)
-        self.btn_compare.setEnabled(has and not self._busy)
-        self.btn_verify.setEnabled(has and not self._busy)
-        self.btn_incremental.setEnabled(has and self._content_reference is not None and not self._busy)
+        self.btn_compare.setEnabled(has and not self._busy and not self._detail_loading)
+        self.btn_verify.setEnabled(has and not self._busy and not self._detail_loading)
+        self.btn_incremental.setEnabled(has and self._content_reference is not None and not self._busy and not self._detail_loading)
         self.empty_box.setVisible(not has)
         if not has:
             self.results_box.hide()
@@ -439,7 +456,7 @@ class PairTab(QWidget):
 
     def _reset_cards(self) -> None:
         for card in (self.card_same, self.card_only_a, self.card_only_b,
-                     self.card_size, self.card_content):
+                     self.card_size, self.card_content, self.card_history_missing):
             card.set_value("—")
 
     def current_pair(self) -> Pair | None:
@@ -452,12 +469,60 @@ class PairTab(QWidget):
         self._refresh_detail()
 
     def _refresh_detail(self) -> None:
+        """摘要、断点统计和首层明细统一在后台读取，切换目标只接纳最新请求。"""
+        self._changes_loader.cancel()
+        self.btn_accept_history.hide()
         pair = self.current_pair()
         if pair is None:
+            self._detail_loader.cancel()
             self._result_source, self._result_record = "", None
             self._content_reference = None
             return
-        self._result_source, self._result_record = difftree.latest_result(self.store, pair.id)
+        self._detail_loading = True
+        self._result_source, self._result_record = "", None
+        self._content_reference = None
+        self._prepared_pending = {}
+        self.diff_view.clear()
+        self._reset_cards()
+        self.results_box.show()
+        self.idle_space.hide()
+        self.result_label.setText("正在读取检查记录…")
+        self.status_label.setText("正在加载摘要和第一层目录…")
+        for button in (self.btn_verify, self.btn_incremental, self.btn_compare, self.btn_changes):
+            button.setEnabled(False)
+        self.lbl_pair_name.setText(pair.name)
+        self.lbl_path_a.setText(pair.path_a)
+        self.lbl_path_b.setText(pair.path_b)
+
+        def load(control: Any, _tell: Any) -> Any:
+            source, record = difftree.latest_result(self.store, pair.id)
+            reference = verify.last_verify(self.store, pair.id, successful_only=True)
+            recent = (verify.recent_runs(self.store, pair.id, 2) if source == "verify"
+                      else self.store.recent_runs(pair.id, 2))
+            pending = {mode: verify.pending_run(self.store, pair.id, mode) for mode in (False, True)}
+            root = None
+            if record:
+                kind = "verify" if source == "verify" else "compare"
+                rid = record["verify_run_id"] if source == "verify" else record["run_id"]
+                root = result_tree(self.store, kind, rid, record, control)
+            return source, record, reference, recent, pending, root, self.store.last_run(pair.id), verify.last_verify(self.store, pair.id)
+
+        self._detail_loader.submit(load, lambda data: self._show_detail(pair, data), self._detail_failed)
+
+    def _detail_failed(self, message: str) -> None:
+        self._detail_loading = False
+        self.diff_view.clear()
+        self.result_label.setText("检查结果读取失败")
+        self.status_label.setText(f"读取检查结果失败：{message}。请重新选择目标后重试。")
+        self.btn_compare.setEnabled(not self._busy)
+        self.btn_verify.setEnabled(not self._busy)
+
+    def _show_detail(self, pair: Pair, data: Any) -> None:
+        self._detail_loading = False
+        (self._result_source, self._result_record, self._content_reference, self._recent_result_runs,
+         self._prepared_pending, root, self._stored_compare, self._stored_verify) = data
+        self.btn_compare.setEnabled(not self._busy)
+        self.btn_verify.setEnabled(not self._busy)
         self.btn_verify.setText("完整内容校验")
         self.btn_incremental.setText("增量内容校验")
         self.lbl_pair_name.setText(pair.name)
@@ -468,15 +533,19 @@ class PairTab(QWidget):
             label.setToolTip(f"卷标：{identity.get('label') or '未绑定'}\n卷标识：{identity.get('volume') or '首次检查时确认'}")
         self._render_last_run()
         self._render_stored_cards(pair)
-        self._load_tree(pair)
+        self._load_tree(pair, root)
         self._update_workflow()
+        self.btn_accept_history.setVisible(
+            self._result_source == "verify" and self._result_record is not None
+            and self._result_record.get("status") == "finished"
+            and bool(self._result_record.get("counts", {}).get("history_changed"))
+        )
 
     def _update_workflow(self) -> None:
         """根据已有记录解释下一步，并明确当前结果检查过的范围。"""
         pair = self.current_pair()
         if pair is None:
             return
-        self._content_reference = verify.last_verify(self.store, pair.id, successful_only=True)
         self.btn_incremental.setEnabled(self._content_reference is not None and not self._busy)
         summary = self._result_record if self._result_source == "compare" else None
         last = self._result_record if self._result_source == "verify" else None
@@ -495,7 +564,7 @@ class PairTab(QWidget):
                 self.lbl_next.setText("补复制或修复后，可用【增量内容校验】确认；定期排查长期存放的数据问题，请使用【完整内容校验】。")
             mode = "增量内容校验 · 其余沿用历史" if last.get("incremental") else "完整内容校验"
             self.result_label.setText(f"当前展示：{mode} · {str(last['timestamp'])[:19]}")
-            runs = verify.recent_runs(self.store, pair.id, 2)
+            runs = self._recent_result_runs
         elif summary:
             different = bool(summary.get("errors")) or any(summary.get("counts", {}).get(key) for key in ("only_a", "only_b", "size_diff", "mtime_diff"))
             recommend_compare = different and self._content_reference is None
@@ -504,7 +573,7 @@ class PairTab(QWidget):
                 if different else "本次文件结构已一致，内容本次未校验。如需确认内容一致，可直接做【内容校验】。"
             )
             self.result_label.setText(f"当前展示：结构比对 · {str(summary['timestamp'])[:19]} · 文件内容本次未校验")
-            runs = self.store.recent_runs(pair.id, 2)
+            runs = self._recent_result_runs
         else:
             self.lbl_next.setText("冷备对已建立。两种检查可独立运行：快速核对文件清单选【结构比对】，确认文件内容选【内容校验】。")
             runs = []
@@ -518,7 +587,7 @@ class PairTab(QWidget):
         if not self._busy:
             pending = []
             for incremental, button in ((False, self.btn_verify), (True, self.btn_incremental)):
-                record = verify.pending_run(self.store, pair.id, incremental)
+                record = self._prepared_pending.get(incremental)
                 if record:
                     button.setText("继续增量校验" if incremental else "继续完整校验")
                     pending.append(f"{'增量' if incremental else '完整'}校验 {record['started']}，已保存 {record['saved_files']:,} 个文件")
@@ -573,25 +642,10 @@ class PairTab(QWidget):
         self.status_label.setToolTip(verify.scope_text(self._result_record.get("scope", {}))
                                      + "\n" + "\n".join(self._result_record.get("errors", [])))
 
-    def _load_tree(self, pair: Pair) -> None:
-        """把最近一次比对/校验的完整清单装进双树视图（只读 SQLite，不碰硬盘）。"""
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            # 按本次刷新选中的记录直接加载，不能再独立优先选择旧的内容校验。
-            record = self._result_record
-            if record is None:
-                root, source = None, ""
-            elif self._result_source == "verify":
-                source = "增量内容校验" if record.get("incremental") else "完整内容校验"
-                root = difftree.load_verify(self.store, record["verify_run_id"])
-            else:
-                root, source = difftree.load_compare(self.store, record["run_id"]), "结构比对"
-        except Exception:  # noqa: BLE001 - 库损坏时不能让整个页面挂掉
-            get_logger().exception("加载盘对结果树失败 pair=%s", pair.id)
-            root, source = None, ""
-        finally:
-            QApplication.restoreOverrideCursor()
-
+    def _load_tree(self, pair: Pair, root: Any) -> None:
+        """只展示后台已准备的首层数据，其余目录展开时读取。"""
+        record = self._result_record or {}
+        source = ("增量内容校验" if record.get("incremental") else "完整内容校验") if self._result_source == "verify" else "结构比对"
         if root is None:
             self.diff_view.clear()
             return
@@ -605,7 +659,7 @@ class PairTab(QWidget):
         if pair is None:
             return
         parts = []
-        summary = self.store.last_run(pair.id)
+        summary = self._stored_compare
         if summary:
             counts = summary.get("counts", {})
             pieces = [f"一致 {counts.get('same', 0):,}"]
@@ -615,7 +669,7 @@ class PairTab(QWidget):
                     pieces.append(f"{text} {counts[key]:,}")
             verdict = "结构一致" if len(pieces) == 1 else "有差异"
             parts.append(f"结构比对：{str(summary['timestamp'])[:19]} · {verdict}（{' / '.join(pieces)}）")
-        last = verify.last_verify(self.store, pair.id)
+        last = self._stored_verify
         if last:
             counts = last["counts"]
             quick = "· 增量校验" if last.get("incremental") else "· 完整校验"
@@ -652,13 +706,15 @@ class PairTab(QWidget):
                                + ("展开详情查看路径和原因。" if errors else ""))
         if errors:
             box.setDetailedText("\n".join(errors))
-        if record.get("history_timestamp"):
+        if record.get("scope", {}).get("history_reference") == "confirmed":
+            box.setInformativeText(box.informativeText() + "\n同侧历史指纹参照：各文件已确认的版本；首次采用历史中最早的两侧一致版本。")
+        elif record.get("history_timestamp"):
             box.setInformativeText(box.informativeText() + f"\n同侧历史指纹参照：{record['history_timestamp']}")
         box.exec()
 
     def _prepare_pair(self, callback: Any) -> None:
         """身份探测在后台执行，旧盘符被占用时只寻找已绑定的原卷。"""
-        if self._busy:
+        if self._busy or self._detail_loading:
             return
         pair = self.current_pair()
         if pair is None:
@@ -769,45 +825,100 @@ class PairTab(QWidget):
         self._reload()
 
     # -- 与上次对比 ------------------------------------------------------- #
+    def on_accept_history(self) -> None:
+        """默认不勾选任何文件，明确确认范围后只更新这些文件的未来参照。"""
+        pair, record = self.current_pair(), self._result_record
+        if self._busy or pair is None or self._result_source != "verify" or not record:
+            return
+        try:
+            rows = verify.pending_history_changes(self.store, pair.id, record["verify_run_id"])
+        except Exception as exc:
+            self._warn(f"读取待确认文件失败：{exc}")
+            return
+        if not rows:
+            QMessageBox.information(self, "没有待确认文件", "本次记录的历史变化已确认，或已没有可确认文件。原检查记录保持原样，请再次校验查看当前结论。")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("确认历史内容变化")
+        dialog.resize(680, 440)
+        layout = QVBoxLayout(dialog)
+        explanation = QLabel(
+            "以下文件在所选记录中两侧一致，但与已确认指纹不同。\n"
+            "请只勾选你已核实为正确版本的文件。确认采用该记录中的版本，不读取或修改磁盘文件；"
+            "其他文件的参照及历史检查结论保持原样。"
+        )
+        explanation.setWordWrap(True)
+        layout.addWidget(explanation)
+        files = QListWidget()
+        for row in rows:
+            item = QListWidgetItem(row["display"])
+            item.setData(Qt.UserRole, row["key"])
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Unchecked)
+            files.addItem(item)
+        layout.addWidget(files, 1)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        confirm = QPushButton("确认勾选的文件")
+        confirm.setEnabled(False)
+        files.itemChanged.connect(lambda _item: confirm.setEnabled(any(
+            files.item(i).checkState() == Qt.Checked for i in range(files.count())
+        )))
+        confirm.clicked.connect(dialog.accept)
+        cancel = QPushButton("取消")
+        cancel.clicked.connect(dialog.reject)
+        cancel.setDefault(True)
+        buttons.addWidget(confirm)
+        buttons.addWidget(cancel)
+        layout.addLayout(buttons)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        keys = [files.item(i).data(Qt.UserRole) for i in range(files.count())
+                if files.item(i).checkState() == Qt.Checked]
+        try:
+            count = verify.accept_history_changes(self.store, pair.id, record["verify_run_id"], keys)
+        except Exception as exc:
+            self._warn(f"确认历史变化失败：{exc}")
+            return
+        QMessageBox.information(self, "已更新所选文件参照", f"已确认 {count:,} 个文件。请再次校验查看当前结论；过去的检查记录不会改写。")
+
     def on_compare_with_last(self) -> None:
+        if self._busy or self._detail_loading:
+            return
         pair = self.current_pair()
         if pair is None:
             return
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        error = ""
-        try:
-            # 数据来源与页面上正在看的树保持一致
-            if self._result_source == "verify":
-                runs = verify.recent_runs(self.store, pair.id, 2)
-                source_text = "内容校验"
-                load = lambda rid: difftree.load_verify(self.store, rid)  # noqa: E731
-            else:
-                runs = self.store.recent_runs(pair.id, 2)
-                source_text = "结构比对"
-                load = lambda rid: difftree.load_compare(self.store, rid)  # noqa: E731
-            new_root = old_root = None
-            if len(runs) >= 2:
-                new_root = load(runs[0]["run_id"])
-                old_root = load(runs[1]["run_id"])
-        except Exception as exc:  # noqa: BLE001 - 库损坏时给提示，不崩
-            error = str(exc)
-            runs, source_text = [], ""
-        finally:
-            QApplication.restoreOverrideCursor()
+        kind = "verify" if self._result_source == "verify" else "compare"
+        self.btn_changes.setEnabled(False)
+        self.status_label.setText("正在后台对比两次检查的问题清单…")
 
-        if error:
-            self._warn(f"读取历史记录失败：{error}")
-            return
+        def load(control: Any, _tell: Any) -> Any:
+            runs = (verify.recent_runs(self.store, pair.id, 2) if kind == "verify"
+                    else self.store.recent_runs(pair.id, 2))
+            changes = issue_changes(self.store, kind, runs[0]["run_id"], runs[1]["run_id"], control) if len(runs) >= 2 else []
+            return runs, changes
+
+        self._changes_loader.submit(load, lambda data: self._show_changes(data, kind), self._changes_failed)
+
+    def _changes_failed(self, message: str) -> None:
+        self.btn_changes.setEnabled(not self._busy and not self._detail_loading)
+        self.status_label.setText(f"读取历史对比失败：{message}")
+
+    def _show_changes(self, data: Any, kind: str) -> None:
+        runs, changes = data
+        self._update_workflow()
+        pair = self.current_pair()
+        if pair:
+            self._render_stored_cards(pair)
         if len(runs) < 2:
             QMessageBox.information(
                 self,
                 "还没有可对比的记录",
-                f"这个冷备对目前只有 {len(runs)} 次{source_text}记录。\n"
+                f"这个冷备对目前只有 {len(runs)} 次{'内容校验' if kind == 'verify' else '结构比对'}记录。\n"
                 "再跑一次之后，就能看出哪些文件是新出现的问题。",
             )
             return
 
-        changes = difftree.diff_problems(old_root, new_root)
         ChangesDialog(
             changes,
             f"本次（{runs[0]['timestamp']}）",
@@ -1036,6 +1147,8 @@ class PairTab(QWidget):
 
     def _set_busy(self, busy: bool) -> None:
         if busy:
+            self._detail_loader.cancel()
+            self._changes_loader.cancel()
             # 取消开始确认后恢复原提示，避免空闲页面仍显示“正在检查”。
             self._idle_guide = self.lbl_next.text()
         self._busy = busy
@@ -1043,6 +1156,7 @@ class PairTab(QWidget):
         self.btn_verify.setEnabled(not busy)
         self.btn_incremental.setEnabled(not busy and self._content_reference is not None)
         self.btn_changes.setEnabled(not busy)
+        self.btn_accept_history.setEnabled(not busy)
         self.btn_new.setEnabled(not busy)
         self.btn_remove.setEnabled(not busy)
         self.pair_combo.setEnabled(not busy)
@@ -1096,6 +1210,12 @@ class PairTab(QWidget):
             )
 
     def _set_cards(self, counts: dict[str, int], clean: bool, *, content_checked: bool = False) -> None:
+        self.card_history_missing.setVisible(content_checked)
+        # 旧记录没有评估此项，有异常的本次记录也不能把未评估显示成零。
+        assessed = (self._result_record or {}).get("scope", {}).get("history_missing_checked")
+        missing_text = f"{counts.get('history_missing', 0):,}" if assessed is True else "待复核" if assessed is False else "未评估"
+        self.card_history_missing.set_value(missing_text,
+                                           theme.WARN if counts.get("history_missing") else None)
         self.card_same.set_value(f"{counts.get('same', 0):,}",
                                  theme.OK if clean else None)
         self.card_only_a.set_value(f"{counts.get('only_a', 0):,}",

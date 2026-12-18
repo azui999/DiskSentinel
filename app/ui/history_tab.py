@@ -1,19 +1,19 @@
 """校验历史页签（P3）：把单盘自检和盘对校验的运行记录放在一起看。
 
 回答的是"这块盘过去几次复检都什么结果""上次发现的那几个坏文件还在不在"。
-明细不另存一份——每次运行的清单都在库里，选中时现场重放比对，
-所以历史记录不会随数据库增长而多占空间。
+默认显示全部清单的第一层，展开目录时才读取它的下一层。
 """
 from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtCore import QSignalBlocker, Qt, Slot
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QProgressBar,
     QPushButton,
     QSplitter,
     QStackedWidget,
@@ -23,10 +23,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import difftree, pairing, verify, watch
+from .. import difftree, verify, watch
+from ..history_details import open_history
 from ..pairing import PairStore
 from . import theme
-from .common import StyledComboBox, fmt_size
+from .common import StyledComboBox, TaskWorker
 from .diff_trees import DiffTrees, TreePanel
 
 _STATUS_TEXT = {
@@ -39,14 +40,40 @@ _STATUS_TEXT = {
 }
 
 
+def _loading_panel(message: str) -> QWidget:
+    """在可用区域居中显示不定进度，读取时间未知时保持动画。"""
+    panel = QWidget()
+    layout = QVBoxLayout(panel)
+    layout.setSpacing(12)
+    layout.addStretch(1)
+    label = QLabel(message)
+    label.setObjectName("Muted")
+    layout.addWidget(label, 0, Qt.AlignHCenter)
+    progress = QProgressBar()
+    progress.setObjectName("ScanBar")
+    progress.setRange(0, 0)
+    progress.setTextVisible(False)
+    progress.setFixedSize(180, 8)
+    progress.setAccessibleName(message)
+    layout.addWidget(progress, 0, Qt.AlignHCenter)
+    layout.addStretch(1)
+    return panel
+
+
 class HistoryTab(QWidget):
-    def __init__(self) -> None:
+    def __init__(self, store: PairStore, watch_store: watch.WatchStore) -> None:
         super().__init__()
-        self.store = PairStore()
-        self.watch = watch.WatchStore(self.store)
+        self.store = store
+        self.watch = watch_store
         self._records: list[dict[str, Any]] = []
+        self._list_worker: TaskWorker | None = None
+        self._refresh_pending = False
+        # 只保留当前选中的请求和正在读取的记录，快速切换时不累积明细任务。
+        self._detail_worker: TaskWorker | None = None
+        self._requested_detail: dict[str, Any] | None = None
+        self._loading_detail: dict[str, Any] | None = None
         self._build_ui()
-        self.refresh()
+        self._render_list()
 
     # ------------------------------------------------------------------ #
     def _build_ui(self) -> None:
@@ -68,6 +95,16 @@ class HistoryTab(QWidget):
         self.btn_refresh.clicked.connect(self.refresh)
         top.addWidget(self.btn_refresh)
         layout.addLayout(top)
+
+        self.list_status = QLabel("")
+        self.list_status.setObjectName("Muted")
+        self.list_status.setWordWrap(True)
+        self.list_status.hide()
+        layout.addWidget(self.list_status)
+
+        self.list_loading = _loading_panel("正在读取校验历史…")
+        self.list_loading.hide()
+        layout.addWidget(self.list_loading, 1)
 
         self.list_hint = QLabel(
             "每次结构比对、内容校验、单盘复检都会在这里留一条记录。"
@@ -115,6 +152,8 @@ class HistoryTab(QWidget):
         )
         self.detail_stack.addWidget(self.pair_view)    # index 0: 盘对
         self.detail_stack.addWidget(self.watch_view)   # index 1: 单盘自检
+        self.detail_loading = _loading_panel("正在读取这条记录的明细…")
+        self.detail_stack.addWidget(self.detail_loading)
         detail_layout.addWidget(self.detail_stack, 1)
         splitter.addWidget(detail_box)
 
@@ -143,15 +182,66 @@ class HistoryTab(QWidget):
         layout.addWidget(self.empty_box, 1)
 
     # ------------------------------------------------------------------ #
+    @Slot()
     def refresh(self) -> None:
+        if self._list_worker is not None:
+            self._refresh_pending = True
+            return
+        self.btn_refresh.setEnabled(False)
+        self.list_status.hide()
+        self.results_splitter.hide()
+        self.list_hint.hide()
+        self.empty_box.hide()
+        self.filter_combo.setEnabled(False)
+        self.list_loading.show()
+        # 查询内部各自打开 SQLite 连接，不跨线程传递连接或操作控件。
+        worker = TaskWorker(lambda _control, _tell: self._load_records(), self)
+        worker.succeeded.connect(self._show_records)
+        worker.failed.connect(self._show_list_error)
+        worker.finished.connect(self._finish_refresh)
+        worker.finished.connect(worker.deleteLater)
+        self._list_worker = worker
+        worker.start()
+
+    def _load_records(self) -> list[dict[str, Any]]:
         records = (
             watch.all_runs(self.store, 300)
             + verify.all_runs(self.store, 300)
             + self.store.all_runs(300)   # 结构比对（runs 表）
         )
         records.sort(key=lambda r: r.get("finished") or r.get("started") or "", reverse=True)
+        return records
+
+    @Slot(object)
+    def _show_records(self, records: list[dict[str, Any]]) -> None:
+        if self._refresh_pending or not self.isEnabled():
+            return
+        self.list_loading.hide()
         self._records = records
         self._render_list()
+
+    @Slot(str)
+    def _show_list_error(self, message: str) -> None:
+        if not self._refresh_pending:
+            self.list_loading.hide()
+            self.list_status.setText(f"读取校验历史失败：{message}")
+            self.list_status.show()
+            if self._records:
+                has_rows = self.run_table.rowCount() > 0
+                self.results_splitter.setVisible(has_rows)
+                self.list_hint.setVisible(has_rows)
+                self.empty_box.setVisible(not has_rows)
+
+    @Slot()
+    def _finish_refresh(self) -> None:
+        self._list_worker = None
+        self.btn_refresh.setEnabled(True)
+        self.filter_combo.setEnabled(True)
+        # 刷新过程中若有回收站操作等新请求，合并成下一次刷新。
+        if self._refresh_pending:
+            self._refresh_pending = False
+            if self.isEnabled():
+                self.refresh()
 
     def _render_list(self) -> None:
         # 刷新保留正在查看的记录；表格项直接保存记录，避免重建时旧行号对应到新数据。
@@ -231,20 +321,23 @@ class HistoryTab(QWidget):
 
     def _on_selected(self) -> None:
         rows = {index.row() for index in self.run_table.selectedItems()}
-        if not rows:
+        record = self._record_at(min(rows)) if rows else None
+        self._requested_detail = record
+        self.detail_label.setToolTip("")
+        self.pair_view.clear()
+        self.watch_view.clear()
+        if record is None:
+            self.detail_stack.hide()
+            self.detail_label.show()
             self.detail_label.setText(
                 "选中上面一条记录查看明细" if self.run_table.rowCount() else
                 "当前没有校验记录。可调整筛选，或到「盘对校验」「单盘自检」执行检查。"
             )
-            self.detail_label.setToolTip("")
-            self.pair_view.clear()
-            self.watch_view.clear()
-            self.detail_stack.hide()
             return
-        record = self._record_at(min(rows))
-        if record is None:
-            return
-        self._render_detail(record)
+        self.detail_label.hide()
+        self.detail_stack.setCurrentWidget(self.detail_loading)
+        self.detail_stack.show()
+        self._start_detail()
 
     def _record_at(self, row: int) -> dict[str, Any] | None:
         item = self.run_table.item(row, 0)
@@ -253,19 +346,72 @@ class HistoryTab(QWidget):
         record = item.data(Qt.UserRole)
         return record if isinstance(record, dict) else None
 
-    def _render_detail(self, record: dict[str, Any]) -> None:
-        # 切换记录先清除旧说明，读取失败时也不保留上一条记录的异常提示。
-        self.detail_label.setToolTip("")
-        self.detail_stack.show()
-        # 明细不另存：每次运行的完整清单都在库里，选中时现场重放成树
-        if record["source"] == "watch":
+    def _start_detail(self) -> None:
+        record = self._requested_detail
+        if record is None or self._detail_worker is not None or not self.isEnabled():
+            return
+        self._loading_detail = record
+        worker = TaskWorker(lambda control, _tell: self._load_detail(record, control), self)
+        worker.succeeded.connect(self._show_detail)
+        worker.failed.connect(self._show_detail_error)
+        worker.finished.connect(self._finish_detail)
+        worker.finished.connect(worker.deleteLater)
+        self._detail_worker = worker
+        worker.start()
+
+    def _load_detail(
+        self, record: dict[str, Any], control: verify.Control,
+    ) -> tuple[difftree.DirNode | None, tuple[str, str]]:
+        # 后台只读取第一层。子目录先留作入口，等用户展开时再查。
+        run_id = record["run_id"]
+
+        def replay() -> list[dict[str, Any]]:
+            control.check()
+            if record["source"] == "watch":
+                return watch.result_rows(self.watch, run_id, control=control)
+            return verify.run_rows(self.store, run_id, control=control)
+
+        root = open_history(self.store.connect, record, replay)
+        control.check()
+        root.load_children()
+        paths = self._pair_paths(record.get("pair_id")) if record["source"] == "pair" else ("", "")
+        return root, paths
+
+    @Slot(object)
+    def _show_detail(self, detail: tuple[difftree.DirNode | None, tuple[str, str]]) -> None:
+        # 按请求对象判断结果是否仍对应当前选中行，刷新同一条记录也会发起新的请求。
+        record = self._loading_detail
+        if record is None or record is not self._requested_detail or not self.isEnabled():
+            return
+        root, (path_a, path_b) = detail
+        self._render_detail(record, root, path_a, path_b)
+
+    @Slot(str)
+    def _show_detail_error(self, message: str) -> None:
+        if self._loading_detail is self._requested_detail:
+            self.detail_stack.hide()
+            self.detail_label.setText(f"读取明细失败：{message}")
+            self.detail_label.show()
+
+    @Slot()
+    def _finish_detail(self) -> None:
+        # 本次请求结束后，只补读用户最后选中的记录。
+        has_new_request = self._requested_detail is not self._loading_detail
+        self._detail_worker = None
+        self._loading_detail = None
+        if has_new_request:
+            self._start_detail()
+
+    def _render_detail(
+        self, record: dict[str, Any], root: difftree.DirNode | None, path_a: str, path_b: str,
+    ) -> None:
+        # Qt 控件只在主线程更新，目录节点仍由现有组件按展开情况显示。
+        is_watch = record["source"] == "watch"
+        view = self.watch_view if is_watch else self.pair_view
+        with QSignalBlocker(view.filter_combo):
+            view.filter_combo.setCurrentIndex(view.filter_combo.findData("all"))
+        if is_watch:
             self.detail_stack.setCurrentIndex(1)
-            try:
-                root = difftree.load_watch(self.watch, record["run_id"])
-            except Exception as exc:  # noqa: BLE001
-                self.detail_label.setText(f"读取明细失败：{exc}")
-                self.watch_view.clear()
-                return
             self.watch_view.set_tree(
                 root, f"自检目标 · {record.get('title', '')}",
                 "建立基线" if record.get("kind") == "baseline" else "完整复检",
@@ -275,22 +421,16 @@ class HistoryTab(QWidget):
             )
         else:
             self.detail_stack.setCurrentIndex(0)
-            try:
-                if record.get("kind") == "compare":
-                    root = difftree.load_compare(self.store, record["run_id"])
-                    source = "结构比对"
-                else:
-                    root = difftree.load_verify(self.store, record["run_id"])
-                    source = "增量内容校验" if record.get("kind") == "incremental" else "完整内容校验"
-            except Exception as exc:  # noqa: BLE001
-                self.detail_label.setText(f"读取明细失败：{exc}")
-                self.pair_view.clear()
-                return
-            path_a, path_b = self._pair_paths(record.get("pair_id"))
+            if record.get("kind") == "compare":
+                source = "结构比对"
+            else:
+                source = "增量内容校验" if record.get("kind") == "incremental" else "完整内容校验"
             self.pair_view.set_tree(
                 root, path_a, path_b, source,
                 coverage_complete=record.get("status") == "finished" and not record.get("error_count"),
             )
+        self.detail_stack.show()
+        self.detail_label.show()
 
         if record.get("status") in ("paused", "interrupted", "running", "abandoned"):
             page = "单盘自检" if record["source"] == "watch" else "盘对校验"
@@ -300,8 +440,8 @@ class HistoryTab(QWidget):
         else:
             counts = record.get("counts") or {}
             verdict, _ = _verdict(record)
-            files = root.total_files if root is not None else 0
-            self.detail_label.setText(f"{verdict} · 目录树共 {files:,} 个文件")
+            files = root.known_total_files if root is not None else None
+            self.detail_label.setText(verdict if files is None else f"{verdict} · 清单共 {files:,} 个文件")
             if record["source"] == "pair" and record.get("kind") != "compare":
                 resumed = record.get("resumed_files", 0) if record.get("kind") == "incremental" else record.get("reused_files", 0)
                 inherited = max(0, record.get("reused_files", 0) - resumed)
@@ -368,6 +508,8 @@ def _verdict(record: dict[str, Any]) -> tuple[str, str | None]:
         bad.append(("大小不同", counts["size_diff"], theme.CRIT))
     if counts.get("history_changed"):
         bad.append(("历史内容变化，需确认", counts["history_changed"], theme.WARN))
+    if counts.get("history_missing"):
+        bad.append(("历史文件两侧缺失", counts["history_missing"], theme.WARN))
     if bad:
         return " · ".join(f"{name} {n:,}" for name, n, _ in bad), bad[0][2]
 

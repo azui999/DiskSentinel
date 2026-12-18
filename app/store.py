@@ -34,6 +34,10 @@ _BASE_COLUMNS = ("timestamp", "snapshot_id", "severity", "exit_status")
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
 
 
+class StoreIndexError(OSError):
+    """索引存在但不可用时阻止继续写入，原文件留给用户检查或从备份恢复。"""
+
+
 def _safe_name(text: str) -> str:
     cleaned = _UNSAFE.sub("_", text.strip()).strip(" ._")
     return cleaned[:64]
@@ -66,17 +70,46 @@ class Store:
     # 索引
     # ------------------------------------------------------------------ #
     def _load_index(self) -> dict[str, Any]:
-        if not self.index_path.exists():
-            return {"version": 1, "disks": {}}
         try:
             data = json.loads(self.index_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
+        except FileNotFoundError:
+            # 仅真正不存在的索引视为首次使用，权限或解析错误不能退化为空档案。
             return {"version": 1, "disks": {}}
+        except (ValueError, OSError) as exc:
+            raise self._index_error(f"读取或解析失败：{exc}") from exc
+        self._validate_index(data)
         data.setdefault("version", 1)
-        data.setdefault("disks", {})
         return data
 
+    def _index_error(self, reason: str) -> StoreIndexError:
+        """错误包含可操作的路径和恢复说明，不自动覆盖或重建档案。"""
+        return StoreIndexError(
+            f"硬盘档案索引不可用：{self.index_path}\n{reason}\n"
+            "已停止保存硬盘档案，请检查原文件或关闭软件后从备份恢复。原索引与快照不会被自动清空。"
+        )
+
+    def _validate_index(self, data: Any) -> None:
+        """仅接受现有存储流程能处理的索引结构，避免合法 JSON 中的错误类型被写回。"""
+        if not isinstance(data, dict) or not isinstance(data.get("disks"), dict):
+            raise self._index_error("结构错误：根节点及 disks 必须是对象，且不能缺少 disks。")
+        version = data.get("version", 1)
+        if type(version) is not int or version != 1:
+            raise self._index_error("索引版本无效或当前软件不支持该版本。")
+        for key, entry in data["disks"].items():
+            if not isinstance(key, str) or not key or key in (".", "..") or "/" in key or "\\" in key:
+                raise self._index_error("结构错误：硬盘档案目录名无效。")
+            if not isinstance(entry, dict):
+                raise self._index_error(f"结构错误：档案 {key} 必须是对象。")
+            # 允许旧档案缺少可选字段，但存在的字段必须保持原有类型。
+            for name in ("key", "serial", "model", "protocol", "firmware", "first_seen", "last_seen", "last_device"):
+                if name in entry and not isinstance(entry[name], str):
+                    raise self._index_error(f"结构错误：档案 {key} 的 {name} 必须是字符串。")
+            for name in ("capacity_bytes", "snapshots"):
+                if name in entry and (type(entry[name]) is not int or entry[name] < 0):
+                    raise self._index_error(f"结构错误：档案 {key} 的 {name} 必须是非负整数。")
+
     def _save_index(self, data: dict[str, Any]) -> None:
+        self._validate_index(data)
         _atomic_write(self.index_path, json.dumps(data, ensure_ascii=False, indent=2))
 
     def disks(self) -> dict[str, dict[str, Any]]:
@@ -85,14 +118,16 @@ class Store:
     def disk_dir(self, key: str) -> Path:
         return self.root / "snapshots" / key
 
-    def find_key(self, device: DiskDevice) -> str | None:
+    def find_key(self, device: DiskDevice, *, disks: dict[str, dict[str, Any]] | None = None) -> str | None:
         """查这个设备是否已有历史档案。
 
         序列号是唯一身份，只按序列号匹配；序列号缺失时才退回 型号+容量。
         容量不参与判断：WMI 与 smartctl IDENTIFY 对同一块盘报出的容量可能不同。
         """
         serial = device.serial.strip()
-        for key, entry in self.disks().items():
+        # 列表重建和登记可复用同一份已校验索引，避免清空列表后再次读取坏索引。
+        entries = self.disks() if disks is None else disks
+        for key, entry in entries.items():
             if serial:
                 if (
                     str(entry.get("serial") or "").strip().upper() == serial.upper()
@@ -202,7 +237,7 @@ class Store:
             base = f"{_safe_name(device.model) or 'UNKNOWN'}-{device.capacity_bytes // 1_000_000_000}G-{digest}"
 
         # 沿用已存在的身份匹配结果，换接口或序列号大小写变化不另建一份历史。
-        key = self.find_key(device) or base
+        key = self.find_key(device, disks=disks) or base
         existing = disks.get(key)
         if existing and self._is_conflict(existing, device):
             # 同一个序列号对应不同型号/容量：多是 USB 桥接器给出固定假序列号
@@ -250,7 +285,8 @@ class Store:
 
     def _append_row(self, csv_path: Path, snapshot: Snapshot, metrics: dict[str, Any]) -> None:
         row: dict[str, Any] = {
-            "timestamp": snapshot.collected_at.isoformat(timespec="seconds"),
+            # 新记录保留微秒，已有秒级历史无需改写即可按时间混合排序。
+            "timestamp": snapshot.collected_at.isoformat(timespec="microseconds"),
             "snapshot_id": snapshot.snapshot_id,
             "severity": snapshot.severity,
             "exit_status": snapshot.exit_status,

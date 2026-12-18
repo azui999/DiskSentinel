@@ -43,7 +43,7 @@ from PySide6.QtWidgets import (
 
 from .. import backup, collector, normalize, report
 from ..collector import CollectError, DiskDevice, Snapshot
-from ..store import Store
+from ..store import Store, StoreIndexError
 from . import theme
 from .common import StyledComboBox
 from .recycle_bin import RecycleBinDialog
@@ -340,7 +340,7 @@ class MainWindow(QMainWindow):
         self.files_tabs.setDocumentMode(True)
         self.tab_pair = PairTab()
         self.tab_watch = WatchTab()
-        self.tab_history = HistoryTab()
+        self.tab_history = HistoryTab(self.tab_pair.store, self.tab_watch.watch)
         self.files_tabs.addTab(self.tab_pair, "盘对校验")
         self.files_tabs.addTab(self.tab_watch, "单盘自检")
         self.files_tabs.addTab(self.tab_history, "校验历史")
@@ -362,6 +362,9 @@ class MainWindow(QMainWindow):
             self._activity_source = ""
             self._activity_text = ""
             self.btn_activity.hide()
+            # 自检续跑会更新同一个任务 ID，完成后刷新当前历史页，避免继续显示旧清单。
+            if self.files_tabs.currentWidget() is self.tab_history:
+                self.tab_history.refresh()
 
     def _goto_activity(self) -> None:
         """点顶栏的进行中指示：切到文件功能里对应的子页签。"""
@@ -1296,7 +1299,11 @@ class MainWindow(QMainWindow):
     def _finish(self, on_ok: Callable[[Any], None], result: Any) -> None:
         self._set_busy(False)
         self._worker = None
-        on_ok(result)
+        try:
+            on_ok(result)
+        except StoreIndexError as exc:
+            # 后台操作完成时索引也可能刚好损坏，沿用失败提示而不是展示空档案。
+            self._fail(str(exc))
 
     def _fail(self, message: str) -> None:
         self._set_busy(False)
@@ -1309,7 +1316,11 @@ class MainWindow(QMainWindow):
         self._operation = ""
         self._active_collect_identity = None
         self._set_scanning(False)
-        self._rebuild_list(self.devices, self._selected_identity())
+        try:
+            self._rebuild_list(self.devices, self._selected_identity())
+        except StoreIndexError as exc:
+            # 索引故障不能在失败回调里再次抛出，保留原列表并说明恢复方式。
+            message = str(exc)
         self.statusBar().showMessage("操作失败", 5000)
         if self._close_pending:
             return
@@ -1327,13 +1338,18 @@ class MainWindow(QMainWindow):
         self._rebuild_list([], keep_identity=None)
 
     def _rebuild_list(self, devices: list[DiskDevice], keep_identity: str | None) -> None:
+        # 先读取并校验索引，失败时保留当前列表与选择状态，再由调用方提示恢复方式。
+        entries = self.store.disks()
         self._suppress_select = True
         self._user_pick = False
         self.disk_list.clear()
         self._rows: list[tuple[DiskDevice | None, str | None]] = []
+        connected_keys: set[str] = set()
 
         for device in devices:
-            key = self.store.find_key(device)
+            key = self.store.find_key(device, disks=entries)
+            if key:
+                connected_keys.add(key)
             # 使用最近一次快照的实际检测日期，扫描或登记时间不代表完成过检测。
             history = self.store.history(key) if key else []
             badge = "新设备"
@@ -1344,16 +1360,13 @@ class MainWindow(QMainWindow):
             subtitle = f"{device.capacity_text} · {device.serial or '无序列号'}"
             self._add_row(device.model or device.name, subtitle, badge, device, key, history=history)
 
-        connected_keys = {
-            self.store.find_key(device) for device in devices if self.store.find_key(device)
-        }
         connected_serials = {
             (device.serial.strip().upper(), device.model)
             for device in devices
             if device.serial.strip()
         }
         archived: list[tuple[str, dict[str, Any]]] = []
-        for key, entry in self.store.disks().items():
+        for key, entry in entries.items():
             if key in connected_keys:
                 continue
             # 同序列号但 key 不同（历史脏数据）的条目也不再重复显示
@@ -2228,11 +2241,16 @@ def _format_bytes(size: int | None) -> str:
 
 
 def _format_snapshot_id(snapshot_id: str) -> str:
-    try:
-        stamp = datetime.strptime(snapshot_id, "%Y%m%dT%H%M%S")
-    except ValueError:
-        return snapshot_id
-    return stamp.strftime("%Y-%m-%d %H:%M:%S")
+    # 新 ID 的随机后缀只用于唯一识别，界面展示时间；旧秒级 ID 继续兼容。
+    time_part = snapshot_id.split("_", 1)[0]
+    for pattern in ("%Y%m%dT%H%M%S.%f", "%Y%m%dT%H%M%S"):
+        try:
+            stamp = datetime.strptime(time_part, pattern)
+        except ValueError:
+            continue
+        display = stamp.strftime("%Y-%m-%d %H:%M:%S")
+        return display + (f".{stamp.microsecond:06d}" if "." in time_part else "")
+    return snapshot_id
 
 
 def _safe_filename(text: str) -> str:

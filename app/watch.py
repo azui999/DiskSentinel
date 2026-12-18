@@ -70,6 +70,8 @@ class WatchTarget:
     path: str
     created: str
     baseline_run_id: int | None = None
+    # 卷身份独立于基线保存，重建基线也不能把其他盘绑定到原目标。
+    identity: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -146,6 +148,11 @@ CREATE TABLE IF NOT EXISTS watch_files (
     error    TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (run_id, key)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS watch_issues (
+    run_id INTEGER NOT NULL REFERENCES watch_runs(id) ON DELETE CASCADE,
+    key TEXT NOT NULL, path TEXT NOT NULL, category TEXT NOT NULL,
+    PRIMARY KEY (run_id, key)
+) WITHOUT ROWID;
 """
 
 
@@ -156,6 +163,12 @@ def ensure_schema(store: PairStore) -> None:
     store.ensure_soft_delete()
     with store.connect() as conn:
         store._ensure_column(conn, "watch_runs", "scope_json", "TEXT NOT NULL DEFAULT '{}'")
+        store._ensure_column(conn, "watch_runs", "issues_saved", "INTEGER NOT NULL DEFAULT 0")
+        # 旧版可能已缓存续跑前的过期问题，升级后首次查看时从该次清单重新生成。
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(watch_runs)")}
+        if "issues_replace_version" not in columns:
+            store._ensure_column(conn, "watch_runs", "issues_replace_version", "INTEGER NOT NULL DEFAULT 1")
+            conn.execute("UPDATE watch_runs SET issues_saved=0")
         # 兼容旧版：有读取或扫描错误的已完成记录不能再充当有效基线。
         conn.execute("UPDATE watch_runs SET status='incomplete' WHERE status='finished'"
                      " AND errors_json NOT IN ('[]', '')")
@@ -200,6 +213,10 @@ def ensure_schema(store: PairStore) -> None:
     finally:
         conn.close()
 
+    # 放在旧目标表重建之后补列，避免旧库迁移时丢失新字段。
+    with store.connect() as conn:
+        store._ensure_column(conn, "watch_targets", "identity_json", "TEXT NOT NULL DEFAULT '{}'")
+
 
 # --------------------------------------------------------------------------- #
 # 目标（一块盘 / 一个目录）管理
@@ -219,11 +236,12 @@ class WatchStore:
         """未删除的自检目标（回收站里的不算）。"""
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT id, name, path, created, baseline_run_id"
-                " FROM watch_targets WHERE deleted_at='' ORDER BY id"
+                "SELECT wt.*, wr.scope_json AS baseline_scope FROM watch_targets wt"
+                " LEFT JOIN watch_runs wr ON wr.id=wt.baseline_run_id"
+                " WHERE wt.deleted_at='' ORDER BY wt.id"
             ).fetchall()
         return [
-            WatchTarget(r["id"], r["name"], r["path"], r["created"], r["baseline_run_id"])
+            self._target(r)
             for r in rows
         ]
 
@@ -231,17 +249,45 @@ class WatchStore:
         """回收站里的自检目标：(目标, 删除时间)。"""
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT id, name, path, created, baseline_run_id, deleted_at"
-                " FROM watch_targets WHERE deleted_at<>''"
-                " ORDER BY deleted_at DESC, id DESC"
+                "SELECT wt.*, wr.scope_json AS baseline_scope FROM watch_targets wt"
+                " LEFT JOIN watch_runs wr ON wr.id=wt.baseline_run_id"
+                " WHERE wt.deleted_at<>'' ORDER BY wt.deleted_at DESC, wt.id DESC"
             ).fetchall()
         return [
             (
-                WatchTarget(r["id"], r["name"], r["path"], r["created"], r["baseline_run_id"]),
+                self._target(r),
                 r["deleted_at"],
             )
             for r in rows
         ]
+
+    @staticmethod
+    def _target(row: sqlite3.Row) -> WatchTarget:
+        """旧目标优先从原基线恢复身份，不用当前盘符上的卷推断历史身份。"""
+        identity = json.loads(row["identity_json"] or "{}")
+        if not identity:
+            identity = json.loads(row["baseline_scope"] or "{}").get("identity", {})
+        return WatchTarget(row["id"], row["name"], row["path"], row["created"],
+                           row["baseline_run_id"], identity)
+
+    def bind(self, target: WatchTarget, resolved: Any) -> None:
+        """首次或迁移盘符经用户确认后，仅更新原目标的路径和身份。"""
+        path, identity = resolved
+        # 已绑定的目标只允许迁移原卷路径，不允许重新绑定到其他卷。
+        if target.identity and (target.identity["volume"], target.identity.get("serial")) != (
+                identity["volume"], identity.get("serial")):
+            raise PairError("解析结果不是原自检硬盘，不能更新目标身份。")
+        try:
+            with self.connect() as conn:
+                updated = conn.execute(
+                    "UPDATE watch_targets SET path=?, identity_json=? WHERE id=? AND deleted_at=''",
+                    (path, json.dumps(identity, ensure_ascii=False), target.id),
+                )
+                if not updated.rowcount:
+                    raise PairError("自检目标已被移除，请重新选择。")
+        except sqlite3.IntegrityError as exc:
+            raise PairError("原硬盘的新路径已属于其他自检目标，请先核实目标列表。") from exc
+        target.path, target.identity = path, identity
 
     def add(self, name: str, path: str) -> WatchTarget:
         if not os.path.isdir(path):
@@ -306,6 +352,15 @@ class WatchStore:
     def reset_baseline(self, target_id: int) -> None:
         """清掉基线，下次复检重新建立（用于"文件都换过一批"的场合）。"""
         with self.connect() as conn:
+            # 旧目标可能仅在基线里保存过身份，清空基线前先保留原卷绑定。
+            row = conn.execute(
+                "SELECT wt.*, wr.scope_json AS baseline_scope FROM watch_targets wt"
+                " LEFT JOIN watch_runs wr ON wr.id=wt.baseline_run_id WHERE wt.id=?", (int(target_id),),
+            ).fetchone()
+            if row is not None:
+                target = self._target(row)
+                conn.execute("UPDATE watch_targets SET identity_json=? WHERE id=?",
+                             (json.dumps(target.identity, ensure_ascii=False), int(target_id)))
             conn.execute(
                 "UPDATE watch_targets SET baseline_run_id=NULL WHERE id=?", (int(target_id),)
             )
@@ -414,6 +469,8 @@ def verify_target(
     conn = watch.connect()
     run_id = 0
     try:
+        if not target.identity:
+            raise PairError("尚未确认自检目标的原硬盘身份，请从页面确认连接后开始。")
         baseline = _baseline_run_id(conn, target.id)
         pending = watch.pending_run(target.id) if resume else None
         cached = _load_resume_hashes(conn, pending["id"]) if pending else {}
@@ -421,7 +478,9 @@ def verify_target(
             # 续跑仍使用同一任务 ID；重新扫描中途退出也不会丢掉旧的有效断点。
             run_id = int(pending["id"])
             result.scope = json.loads(pending["scope_json"] or "{}")
-            conn.execute("UPDATE watch_runs SET status='running', finished='' WHERE id=?", (run_id,))
+            # 同一 ID 续跑时旧结论立即失效，不能与正在重建的文件清单混合展示。
+            conn.execute("DELETE FROM watch_issues WHERE run_id=?", (run_id,))
+            conn.execute("UPDATE watch_runs SET status='running', finished='', issues_saved=0, counts_json='{}' WHERE id=?", (run_id,))
         else:
             # 明确从头开始才放弃旧断点，历史清单继续保留。
             conn.execute(
@@ -436,8 +495,11 @@ def verify_target(
             run_id = int(cur.lastrowid or 0)
         conn.commit()
         with IOClient(control, tell) as reader:
-            # 每次任务记录当前卷身份；文件读取前后继续核实，换盘或断联立即中断。
+            # 本次卷必须与已绑定原卷一致；确认后再次换盘也不能进入扫描。
             identity = reader.call("identity", target.path, side="当前")
+            if (identity["volume"], identity.get("serial")) != (
+                    target.identity["volume"], target.identity.get("serial")):
+                raise IOInterrupted("当前目录不是已绑定的原硬盘，请重新确认连接。")
             if pending:
                 saved_identity = json.loads(pending["scope_json"] or "{}").get("identity", {})
                 # 旧断点未保存身份或当前已换盘时，全部重读，避免把别的盘的指纹带入结果。
@@ -493,6 +555,8 @@ def verify_target(
 def scope_text(scope: dict[str, Any]) -> str:
     """把主动排除项与检查期间的变动分开说明，兼容未保存统计的旧记录。"""
     parts = ["范围：普通文件；不单独比较空文件夹，不跟随符号链接或目录联接；跳过系统目录。"]
+    if scope.get("exclude_rule") == "volume-root-system-v1":
+        parts.append("仅排除卷根的已知系统目录，普通同名子目录参与检查。")
     if "system_dirs" not in scope:
         parts.append("该历史记录未保存排除项统计。")
     else:
@@ -695,6 +759,10 @@ def _compare_with_baseline(
 def _finish_run(
     conn: sqlite3.Connection, run_id: int, result: WatchResult, status: str
 ) -> None:
+    if status in ("finished", "incomplete"):
+        # 基线也保存空清单标记，历史页可以直接确认没有差异明细。
+        from .history_details import save_issues
+        save_issues(conn, "watch", run_id, result.rows)
     conn.execute(
         "UPDATE watch_runs SET status=?, finished=?, files=?, bytes=?, counts_json=?,"
         " reused_files=?, hashed_files=?, read_bytes=?, seconds=?, errors_json=?, scope_json=?"
@@ -748,7 +816,7 @@ def all_runs(store: PairStore, limit: int = 200) -> list[dict[str, Any]]:
     return out
 
 
-def result_rows(watch: WatchStore, run_id: int) -> list[dict[str, Any]]:
+def result_rows(watch: WatchStore, run_id: int, *, control: Control | None = None) -> list[dict[str, Any]]:
     """事后重算某次复检的差异明细（历史报告用）。
 
     明细不另存一份：run 与它的基线都在 watch_files 里，随时可重放。
@@ -763,7 +831,7 @@ def result_rows(watch: WatchStore, run_id: int) -> list[dict[str, Any]]:
             return []
         temp = WatchResult()
         _compare_with_baseline(conn, int(run_id), int(row["baseline_run_id"]),
-                               temp, lambda _i: None)
+                               temp, lambda _i: None, control)
         return temp.rows
     finally:
         conn.close()

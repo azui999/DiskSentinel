@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import os
 import sqlite3
 import tempfile
 import zipfile
@@ -61,6 +62,8 @@ def backup_data(target: str | Path, progress: ProgressFn | None = None) -> tuple
     total = len(files)
     written = 0
     total_bytes = 0
+    # 临时 ZIP 与目标位于同一目录，关闭完整压缩包后才原子替换旧备份。
+    temporary_zip: Path | None = None
 
     try:
         with tempfile.TemporaryDirectory(prefix="disksentinel-bak-") as temp_dir:
@@ -72,7 +75,10 @@ def backup_data(target: str | Path, progress: ProgressFn | None = None) -> tuple
                 db_snapshot = temp / "index.db"
                 _snapshot_sqlite(source_db, db_snapshot)
 
-            with zipfile.ZipFile(target_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            with tempfile.NamedTemporaryFile(prefix=".disksentinel-backup-", suffix=".tmp",
+                                             dir=target_path.parent, delete=False) as pending:
+                temporary_zip = Path(pending.name)
+            with zipfile.ZipFile(temporary_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
                 for index, path in enumerate(files, 1):
                     rel = path.relative_to(root)
                     # 数据库走 snapshot 单独写入，避免 zip 里出现两份同名 index.db；
@@ -90,12 +96,17 @@ def backup_data(target: str | Path, progress: ProgressFn | None = None) -> tuple
                     zf.write(db_snapshot, arcname="data/fileindex/index.db")
                     written += 1
                     total_bytes += db_snapshot.stat().st_size
+        # ZIP 及数据库临时目录均已关闭，前面的任一步骤失败都不会触碰已有目标。
+        os.replace(temporary_zip, target_path)
+        temporary_zip = None
     except (OSError, sqlite3.Error, zipfile.BadZipFile) as exc:
-        # 失败时别留下半截 zip，否则用户以为备份成功了
-        try:
-            target_path.unlink(missing_ok=True)
-        except OSError:
-            pass
         raise BackupError(f"备份失败：{exc}") from exc
+    finally:
+        # 只清理本次创建的文件；即使替换失败，也绝不能删除原有目标 ZIP。
+        if temporary_zip is not None:
+            try:
+                temporary_zip.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     return written, total_bytes

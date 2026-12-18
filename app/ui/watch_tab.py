@@ -30,10 +30,11 @@ from PySide6.QtWidgets import (
 
 from .. import difftree, watch
 from ..pairing import PairError, PairStore
-from ..file_io import STALL_TIMEOUT_SECONDS
+from ..file_io import IOClient, STALL_TIMEOUT_SECONDS
+from ..history_details import issue_changes, result_tree
 from . import theme
 from .changes_dialog import ChangesDialog
-from .common import CountCard, StyledComboBox, TaskWorker, fmt_size
+from .common import BackgroundTasks, CountCard, StyledComboBox, TaskWorker, fmt_size
 from .diff_trees import TreePanel
 
 
@@ -127,6 +128,12 @@ class WatchTab(QWidget):
         self._targets: list[watch.WatchTarget] = []
         # 页面统计、目录树与检查说明共用当前展示的同一条记录。
         self._result_record: dict[str, Any] | None = None
+        # 摘要、断点和同基线最近记录与目录首层一起从后台回填。
+        self._detail_loader = BackgroundTasks(self)
+        self._changes_loader = BackgroundTasks(self)
+        self._pending_record: dict[str, Any] | None = None
+        self._recent_checks: list[dict[str, Any]] = []
+        self._detail_loading = False
         self._build_ui()
         self._reload()
 
@@ -364,8 +371,8 @@ class WatchTab(QWidget):
             button.setVisible(has)
         self.status_label.setVisible(has)
         self.btn_remove.setEnabled(has and not self._busy)
-        self.btn_reset.setEnabled(has and bool(self.current_target().baseline_run_id) and not self._busy)
-        self.btn_check.setEnabled(has and not self._busy)
+        self.btn_reset.setEnabled(has and bool(self.current_target().baseline_run_id) and not self._busy and not self._detail_loading)
+        self.btn_check.setEnabled(has and not self._busy and not self._detail_loading)
         if not has:
             self.results_box.hide()
             self.idle_space.hide()
@@ -390,20 +397,54 @@ class WatchTab(QWidget):
         self._refresh_detail()
 
     def _refresh_detail(self) -> None:
+        """摘要、断点与首层目录共用同一个后台请求，切换目标即取消旧回填。"""
+        self._changes_loader.cancel()
         target = self.current_target()
         if target is None:
+            self._detail_loader.cancel()
             return
+        self._detail_loading = True
+        self._result_record = None
+        self._pending_record = None
+        self._recent_checks = []
+        self.diff_view.clear()
+        self._reset_cards()
+        self.results_box.show()
+        self.idle_space.hide()
+        self.result_label.setText("正在读取检查记录…")
+        self.status_label.setText("正在加载摘要和第一层目录…")
+        for button in (self.btn_check, self.btn_changes, self.btn_reset):
+            button.setEnabled(False)
         self.lbl_name.setText(target.name)
         self.lbl_path.setText(f"路径：{target.path}")
 
-        summary = self.watch.last_run(target.id)
+        def load(control: Any, _tell: Any) -> Any:
+            summary = self.watch.last_run(target.id)
+            pending = self.watch.pending_run(target.id)
+            recent = self.watch.recent_checks(target.id, 2)
+            root = result_tree(self.store, "watch", summary["run_id"], summary, control) if summary else None
+            return summary, pending, recent, root
+
+        self._detail_loader.submit(load, lambda data: self._show_detail(target, data), self._detail_failed)
+
+    def _detail_failed(self, message: str) -> None:
+        self._detail_loading = False
+        self.diff_view.clear()
+        self.result_label.setText("自检结果读取失败")
+        self.status_label.setText(f"读取自检结果失败：{message}。请重新选择目标后重试。")
+        self.btn_check.setEnabled(not self._busy)
+
+    def _show_detail(self, target: watch.WatchTarget, data: Any) -> None:
+        self._detail_loading = False
+        summary, self._pending_record, self._recent_checks, root = data
         self._result_record = summary
+        self.btn_check.setEnabled(not self._busy)
         self.lbl_baseline.setText(
             "基线：已建立，后续完整复检始终与此固定基线比较"
             if target.baseline_run_id else "基线：尚未建立"
         )
         self._render_last(summary)
-        self._show_stored(target, summary)
+        self._show_stored(target, summary, root)
         self._refresh_actions()
 
     def _refresh_actions(self) -> None:
@@ -411,7 +452,7 @@ class WatchTab(QWidget):
         target = self.current_target()
         if target is None:
             return
-        pending = self.watch.pending_run(target.id)
+        pending = self._pending_record
         has_baseline = bool(target.baseline_run_id)
         mode = "完整复检" if has_baseline else "建立基线"
         self.btn_check.setText(f"继续{mode}" if pending else mode)
@@ -432,12 +473,12 @@ class WatchTab(QWidget):
             self.lbl_next.setText("先确认当前文件是需要保留的版本，再点击右侧【建立基线】。")
         else:
             self.lbl_next.setText("定期运行【完整复检】；发现差异后先核实文件与备份，修复后再次复检。")
-        self.btn_reset.setEnabled(has_baseline and not self._busy)
+        self.btn_reset.setEnabled(has_baseline and not self._busy and not self._detail_loading)
         self.btn_changes.setEnabled(
             not self._busy and self._result_record is not None
             and self._result_record.get("kind") == "check"
             and self._result_record.get("status") == "finished"
-            and len(self.watch.recent_checks(target.id, 2)) >= 2
+            and not self._detail_loading and len(self._recent_checks) >= 2
         )
 
 
@@ -466,7 +507,7 @@ class WatchTab(QWidget):
             f"上次复检：{summary['timestamp']} · {verdict}（{' / '.join(pieces)}）"
         )
 
-    def _show_stored(self, target: watch.WatchTarget, summary: dict[str, Any] | None) -> None:
+    def _show_stored(self, target: watch.WatchTarget, summary: dict[str, Any] | None, root: Any) -> None:
         """标题、统计、目录树和范围说明统一从已保存记录读取。"""
         self.results_box.setVisible(summary is not None)
         self.idle_space.setVisible(summary is None)
@@ -498,12 +539,6 @@ class WatchTab(QWidget):
         self.status_label.setText(
             verdict + f"\n本次读取 {summary['hashed_files']:,} 个 · 断点沿用 {summary['reused_files']:,} 个"
         )
-        try:
-            root = difftree.load_watch(self.watch, summary["run_id"])
-        except Exception as exc:  # noqa: BLE001 - 明细损坏不能静默显示为一致
-            self.diff_view.clear()
-            self.status_label.setText(self.status_label.text() + f"\n读取明细失败：{exc}")
-            return
         self.diff_view.set_tree(root, f"路径 · {target.path}", mode,
                                 coverage_complete=complete, baseline_only=summary["kind"] == "baseline",
                                 base_path=target.path)
@@ -569,21 +604,29 @@ class WatchTab(QWidget):
         self._reload()
 
     def on_compare_with_last(self) -> None:
-        if self._busy:
+        if self._busy or self._detail_loading:
             return
         target = self.current_target()
         if target is None:
             return
-        try:
-            runs = self.watch.recent_checks(target.id, 2)
-            new_root = old_root = None
-            if len(runs) >= 2:
-                new_root = difftree.load_watch(self.watch, runs[0]["run_id"])
-                old_root = difftree.load_watch(self.watch, runs[1]["run_id"])
-        except Exception as exc:  # noqa: BLE001
-            self._warn(f"读取历史记录失败：{exc}")
-            return
+        self.btn_changes.setEnabled(False)
+        self.status_label.setText("正在后台对比两次复检的问题清单…")
 
+        def load(control: Any, _tell: Any) -> Any:
+            runs = self.watch.recent_checks(target.id, 2)
+            changes = issue_changes(self.store, "watch", runs[0]["run_id"], runs[1]["run_id"], control) if len(runs) >= 2 else []
+            return runs, changes
+
+        self._changes_loader.submit(load, self._show_changes, self._changes_failed)
+
+    def _changes_failed(self, message: str) -> None:
+        self._refresh_actions()
+        self.status_label.setText(f"读取历史对比失败：{message}")
+
+    def _show_changes(self, data: Any) -> None:
+        runs, changes = data
+        self._refresh_actions()
+        self.status_label.setText("两次复检的问题清单对比已完成。")
         if len(runs) < 2:
             QMessageBox.information(
                 self,
@@ -593,7 +636,6 @@ class WatchTab(QWidget):
             )
             return
 
-        changes = difftree.diff_problems(old_root, new_root)
         ChangesDialog(
             changes,
             f"本次（{runs[0]['timestamp']}）",
@@ -632,15 +674,70 @@ class WatchTab(QWidget):
         self.status_label.setText("基线已清除，请点击右侧【建立基线】记录新的固定参照。")
 
     def on_check(self) -> None:
-        if self._busy:
+        """先在后台定位原卷，再显示校验确认，避免直接使用被其他盘占用的盘符。"""
+        if self._busy or self._detail_loading:
             return
         target = self.current_target()
         if target is None:
             return
+        self._activity_text = "确认自检硬盘连接…"
+        self._set_busy(True)
+
+        def prepare(control: Any, tell: Any) -> Any:
+            with IOClient(control, tell) as reader:
+                resolved = reader.call("resolve", [(target.path, target.identity)], side="当前")[0]
+            return resolved, self.watch.pending_run(target.id)
+
+        worker = TaskWorker(prepare, self)
+        worker.progress_data.connect(self._on_progress)
+        worker.succeeded.connect(lambda resolved: self._on_target_ready(target, resolved))
+        worker.paused.connect(self._on_paused)
+        worker.failed.connect(self._on_failed)
+        worker.finished.connect(worker.deleteLater)
+        self._worker = worker
+        worker.start()
+
+    def _on_target_ready(self, target: watch.WatchTarget, prepared: Any) -> None:
+        """旧目标缺少身份时必须明确确认；盘符迁移保留原 ID、基线和历史。"""
+        if not self.isEnabled():
+            return
+        resolved, self._pending_record = prepared
+        self._set_busy(False)
+        path, identity = resolved
+        moved = path != target.path
+        if not target.identity or path != target.path:
+            box = QMessageBox(self)
+            box.setWindowTitle("确认自检硬盘")
+            box.setText("请确认这是原自检硬盘与目录。" if target.baseline_run_id else "请确认自检硬盘与目录。")
+            note = f"目录：{path}\n卷标：{identity.get('label') or '无'}"
+            if path != target.path:
+                note += f"\n原路径：{target.path}"
+            if target.baseline_run_id and not target.identity:
+                note += "\n\n旧基线未保存可核实的卷身份，请自行核对原硬盘；确认后绑定此卷，原基线不变。"
+            box.setInformativeText(note)
+            confirm = box.addButton("确认原硬盘并继续", QMessageBox.AcceptRole)
+            cancel = box.addButton("取消", QMessageBox.RejectRole)
+            box.setDefaultButton(cancel)
+            box.exec()
+            if box.clickedButton() is not confirm:
+                return
+        try:
+            self.watch.bind(target, resolved)
+        except Exception as exc:
+            self._warn(f"保存自检硬盘身份失败：{exc}")
+            return
+        self.lbl_path.setText(f"路径：{target.path}")
+        if moved:
+            # 即使取消后续校验，旧结果的目录定位也必须使用原卷的新路径。
+            self.diff_view.set_base_path(target.path)
+        self._start_check(target)
+
+    def _start_check(self, target: watch.WatchTarget) -> None:
+        """连接确认后沿用原有的基线、断点及只读检查流程。"""
         first = not target.baseline_run_id
         # 有断点时明确询问，不自动把旧指纹混入新的完整复检。
         resume = False
-        pending = self.watch.pending_run(target.id)
+        pending = self._pending_record
         if pending:
             choice = QMessageBox(self)
             choice.setWindowTitle("发现未完成任务")
@@ -763,6 +860,9 @@ class WatchTab(QWidget):
         self._warn(message)
 
     def _set_busy(self, busy: bool) -> None:
+        if busy:
+            self._detail_loader.cancel()
+            self._changes_loader.cancel()
         self._busy = busy
         self.btn_check.setEnabled(not busy)
         self.btn_changes.setEnabled(not busy)

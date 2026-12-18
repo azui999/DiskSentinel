@@ -38,7 +38,7 @@ from .. import difftree
 from ..difftree import DirNode, FileNode
 from ..pairing import _fmt_ts
 from . import theme
-from .common import StyledComboBox, fmt_size
+from .common import BackgroundTasks, StyledComboBox, fmt_size
 
 # 一个文件夹里有太多问题文件时不自动展开，避免一次创建上万项卡住界面
 AUTO_EXPAND_LIMIT = 400
@@ -50,6 +50,19 @@ SEV_COLOR = {2: theme.CRIT, 1: theme.CRIT, 0: theme.ACCENT}
 # ---------------------------------------------------------------------- #
 # 行构造（DiffTrees 与 TreePanel 共用）
 # ---------------------------------------------------------------------- #
+def _filter_text(root: DirNode, all_root: DirNode, category: str) -> str:
+    """懒加载目录只显示已有统计，避免为展示数量而遍历清单。"""
+    visible = root.known_total_files
+    total = all_root.known_total_files
+    if category == "problems" and visible == 0:
+        return "没有问题文件明细"
+    if visible is None:
+        return "按目录查看文件"
+    if total is None:
+        return f"显示 {visible:,} 个文件"
+    return f"显示 {visible:,} / {total:,} 个文件"
+
+
 def _dir_item(node: DirNode) -> QTreeWidgetItem:
     item = QTreeWidgetItem([node.name, ""])
     item.setData(0, Qt.UserRole, ("dir", node))
@@ -58,11 +71,10 @@ def _dir_item(node: DirNode) -> QTreeWidgetItem:
     font = item.font(0)
     font.setBold(True)
     item.setFont(0, font)
-    item.setToolTip(
-        0,
-        f"{node.path}/\n共 {node.total_files:,} 个文件"
-        + (f"，{node.total_problems:,} 个问题" if node.has_problem else ""),
-    )
+    count = node.known_total_files
+    file_count = f"{count:,} 个文件" if count is not None else ""
+    problem_count = f"{node.total_problems:,} 个问题" if node.has_problem else ""
+    item.setToolTip(0, "\n".join(text for text in (f"{node.path}/", file_count, problem_count) if text))
     if node.worst_sev >= 0:
         color = SEV_COLOR[node.worst_sev]
         item.setForeground(0, QColor(color))
@@ -70,7 +82,7 @@ def _dir_item(node: DirNode) -> QTreeWidgetItem:
         item.setText(1, f"{node.total_problems:,} 个问题")
     else:
         item.setForeground(1, QColor(theme.TEXT_FAINT))
-        item.setText(1, f"{node.total_files:,} 个文件")
+        item.setText(1, file_count)
     return item
 
 
@@ -99,12 +111,12 @@ def _file_item(node: FileNode, side: str, names: dict[str, str]) -> QTreeWidgetI
 
 def _history_text(node: FileNode, side: str) -> str:
     """同侧历史只提供版本线索，不据此自动选择覆盖方向。"""
-    text = {"unchanged": "与上次同侧指纹一致", "changed": "与上次同侧指纹不同",
+    text = {"unchanged": "与历史参照指纹一致", "changed": "与历史参照指纹不同",
             "changed_after_difference": "与上次同侧指纹不同（上次两侧不一致）",
             "new": "无同侧历史指纹", "not_read": "沿用历史，本次未重读",
             "unreadable": "本次无法确认指纹"}.get(getattr(node, f"history_{side}"), "")
     previous = getattr(node, f"previous_sha_{side}")
-    return text + (f"（上次 SHA {previous[:12]}…）" if previous else "")
+    return text + (f"（参照 SHA {previous[:12]}…）" if previous else "")
 
 
 def _file_tooltip(node: FileNode, side: str, names: dict[str, str]) -> str:
@@ -169,10 +181,13 @@ class _DetailBar(QFrame):
             label.hide()
 
     def show_dir(self, node: DirNode) -> None:
-        self.lbl_path.setText(
-            f"{node.path}/ · 共 {node.total_files:,} 个文件"
-            + (f"，{node.total_problems:,} 个问题" if node.has_problem else "")
-        )
+        count = node.known_total_files
+        details = [f"{node.path}/"]
+        if count is not None:
+            details.append(f"共 {count:,} 个文件")
+        if node.has_problem:
+            details.append(f"{node.total_problems:,} 个问题")
+        self.lbl_path.setText(" · ".join(details))
         self.lbl_a.setText("")
         self.lbl_b.setText("")
         self.lbl_advice.setText("")
@@ -216,8 +231,16 @@ class _DetailBar(QFrame):
             )
 
 
+def _expand_history_folder(item: QTreeWidgetItem, _column: int) -> None:
+    """历史目录可单击展开，复用展开事件按需读取这一层。"""
+    payload = item.data(0, Qt.UserRole)
+    if payload and payload[0] == "dir" and payload[1].loads_on_demand and not item.isExpanded():
+        item.setExpanded(True)
+
+
 def _make_tree() -> QTreeWidget:
     tree = QTreeWidget()
+    tree.itemClicked.connect(_expand_history_folder)
     tree.setColumnCount(2)
     tree.setHeaderLabels(["名称", "问题"])
     tree.setUniformRowHeights(True)   # 大目录下的关键性能开关
@@ -251,6 +274,8 @@ class TreePanel(QWidget):
         self._all_root: DirNode | None = None
         self._base_path = ""
         self._index: dict[str, QTreeWidgetItem] = {}
+        self._layers = BackgroundTasks(self)
+        self._expand_requested = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -310,6 +335,8 @@ class TreePanel(QWidget):
 
     # ------------------------------------------------------------------ #
     def clear(self) -> None:
+        self._layers.cancel()
+        self._expand_requested = False
         self._root = None
         self._all_root = None
         self._base_path = ""
@@ -332,35 +359,47 @@ class TreePanel(QWidget):
         self._apply_filter()
 
         problems = root.total_problems
-        files = root.total_files
+        files = root.known_total_files
         # 基线建立没有差异结论，未完成记录不能因为没有问题标记就显示全部一致。
         conclusion = ("检查未完整结束，请查看异常说明" if not coverage_complete else
                       "仅记录文件状态，未作差异判断" if baseline_only else
                       f"{problems:,} 项差异" if problems else "未发现差异")
-        self.lbl_summary.setText(f"· {source}结果 · 共 {files:,} 个文件，{conclusion}")
+        count = f"共 {files:,} 个文件，" if files is not None else ""
+        self.lbl_summary.setText(f"· {source}结果 · {count}{conclusion}")
         self.lbl_summary.setStyleSheet(
             f"color:{theme.WARN if not coverage_complete else theme.TEXT_MUTED if baseline_only else theme.CRIT if problems else theme.OK}; font-size:12px;"
         )
-        self.expand_problems()
-
     def _apply_filter(self, _index: int = 0) -> None:
         """保留原始清单，切换筛选时按需重建可见目录树。"""
         if self._all_root is None:
             return
         category = self.filter_combo.currentData()
 
-        def files(node: DirNode):
-            for item in node.files.values():
-                if category == "all" or (category == "problems" and item.has_problem) or item.issue == category:
-                    yield item
-            for child in node.dirs.values():
-                yield from files(child)
+        original = self._all_root
+        self._layers.cancel()
+        self._expand_requested = False
+        self._root = None
+        self.detail.reset()
+        self.tree.clear()
+        self._index = {}
+        self.lbl_filtered.setText("正在读取目录…")
+        def load(_control: Any, _tell: Any) -> DirNode:
+            root = original.filtered(category)
+            root.load_children()
+            return root
 
-        self._root = self._all_root if category == "all" else difftree.build(files(self._all_root))
+        self._layers.submit(load,
+                            lambda root: self._display_root(root, category),
+                            lambda message: self.lbl_filtered.setText(f"读取目录失败：{message}"))
+
+    def _display_root(self, root: DirNode, category: str) -> None:
+        self._root = root
         self.detail.reset()
         self._fill_top(self._root)
-        self.lbl_filtered.setText(f"显示 {self._root.total_files:,} / {self._all_root.total_files:,} 个文件")
-        self.expand_problems()
+        self.lbl_filtered.setText(_filter_text(root, self._all_root, category))
+        # 历史明细初始只显示根目录，用户可按需展开问题目录。
+        if not self._root.loads_on_demand:
+            self.expand_problems()
 
     def _show_context_menu(self, position: Any) -> None:
         """只打开自检目录所在位置；历史路径已消失时退回最近存在的父目录。"""
@@ -405,13 +444,35 @@ class TreePanel(QWidget):
             self.tree.addTopLevelItem(item)
             self._index[node.path] = item
 
-    def _ensure_children(self, item: QTreeWidgetItem) -> None:
+    def _ensure_children(self, item: QTreeWidgetItem) -> bool:
         if item.data(0, Qt.UserRole + 1):
-            return
+            return True
         payload: Any = item.data(0, Qt.UserRole)
         if not payload or payload[0] != "dir":
-            return
+            return False
         node: DirNode = payload[1]
+        if node.loads_on_demand and not node.children_loaded:
+            if item.data(0, Qt.UserRole + 2):
+                return False
+            item.setData(0, Qt.UserRole + 2, True)
+            text = item.text(1)
+            item.setText(1, "正在读取…")
+
+            def loaded(_result: Any) -> None:
+                item.setData(0, Qt.UserRole + 2, False)
+                item.setText(1, text)
+                self._ensure_children(item)
+                if self._expand_requested:
+                    item.setExpanded(True)
+                    self._expand_node(self.tree, node)
+
+            def failed(message: str) -> None:
+                item.setData(0, Qt.UserRole + 2, False)
+                item.setText(1, text)
+                self.lbl_filtered.setText(f"读取目录失败：{message}")
+
+            self._layers.submit(lambda _control, _tell: node.load_children(), loaded, failed, replace=False)
+            return False
         item.setData(0, Qt.UserRole + 1, True)
         for child in node.sorted_dirs():
             sub = _dir_item(child)
@@ -419,6 +480,7 @@ class TreePanel(QWidget):
             self._index[child.path] = sub
         for file_node in node.sorted_files():
             item.addChild(_file_item(file_node, "a", self._names))
+        return True
 
     def _on_expanded(self, item: QTreeWidgetItem) -> None:
         self._ensure_children(item)
@@ -432,12 +494,14 @@ class TreePanel(QWidget):
         if payload[0] == "file":
             self.detail.show_file(payload[1], self._names)
         else:
-            self._ensure_children(current)
+            if not payload[1].loads_on_demand:
+                self._ensure_children(current)
             self.detail.show_dir(payload[1])
 
     def expand_problems(self) -> None:
         if self._root is None:
             return
+        self._expand_requested = True
         self._expand_node(self.tree, self._root)
 
     def _expand_node(self, tree: QTreeWidget, node: DirNode) -> None:
@@ -447,14 +511,19 @@ class TreePanel(QWidget):
             if child.total_problems > AUTO_EXPAND_LIMIT:
                 continue
             item = self._index.get(child.path)
-            if item is None:
+            if item is None or not self._ensure_children(item):
                 continue
             item.setExpanded(True)
-            self._ensure_children(item)
             self._expand_node(tree, child)
 
     def collapse_all(self) -> None:
+        self._expand_requested = False
         self.tree.collapseAll()
+
+    def set_base_path(self, path: str) -> None:
+        """原卷迁移盘符后仅更新目录定位，无需重新查询整份结果。"""
+        self._base_path = path
+        self.label_side.setText(f"路径 · {path}")
 
 
 class DiffTrees(QWidget):
@@ -468,6 +537,8 @@ class DiffTrees(QWidget):
         self._syncing = False
         self._names = {"a": "A 侧", "b": "B 侧"}
         self._paths: dict[str, str] = {}
+        self._layers = BackgroundTasks(self)
+        self._expand_requested = False
         self._build_ui()
 
     # ------------------------------------------------------------------ #
@@ -514,7 +585,8 @@ class DiffTrees(QWidget):
         for text, category in (("全部文件", "all"), ("仅问题文件", "problems"),
                                ("只在 A", "only_a"), ("只在 B", "only_b"),
                                ("大小不同", "size_diff"), ("内容不同", "content_diff"),
-                               ("无法读取", "unreadable"), ("历史内容变化", "history_changed")):
+                               ("无法读取", "unreadable"), ("历史内容变化", "history_changed"),
+                               ("历史文件两侧缺失", "history_missing")):
             self.filter_combo.addItem(text, category)
         self.filter_combo.currentIndexChanged.connect(self._apply_filter)
         filters.addWidget(self.filter_combo)
@@ -564,6 +636,8 @@ class DiffTrees(QWidget):
     # 装载
     # ------------------------------------------------------------------ #
     def clear(self) -> None:
+        self._layers.cancel()
+        self._expand_requested = False
         self._root = None
         self._all_root = None
         self.lbl_filtered.clear()
@@ -590,7 +664,7 @@ class DiffTrees(QWidget):
         self._apply_filter()
 
         problems = root.total_problems
-        files = root.total_files
+        files = root.known_total_files
         # 增量沿用与扫描不完整不能被表述为本次全部内容均已检查通过。
         if not coverage_complete:
             conclusion = f"{problems:,} 个问题；存在未完成的读取或扫描" if problems else "读取范围不完整，请查看异常说明"
@@ -600,32 +674,43 @@ class DiffTrees(QWidget):
             conclusion = "未发现差异，其余沿用历史"
         else:
             conclusion = "全部一致"
-        self.lbl_summary.setText(
-            f"· {source}结果 · 共 {files:,} 个文件，{conclusion}"
-        )
+        count = f"共 {files:,} 个文件，" if files is not None else ""
+        self.lbl_summary.setText(f"· {source}结果 · {count}{conclusion}")
         self.lbl_summary.setStyleSheet(
             f"color:{theme.CRIT if problems or not coverage_complete else theme.OK}; font-size:12px;"
         )
-        self.expand_problems()
-
     def _apply_filter(self, _index: int = 0) -> None:
         if self._all_root is None:
             return
         category = self.filter_combo.currentData()
 
-        def files(node: DirNode):
-            for item in node.files.values():
-                if category == "all" or (category == "problems" and item.has_problem) or item.issue == category:
-                    yield item
-            for child in node.dirs.values():
-                yield from files(child)
+        original = self._all_root
+        self._layers.cancel()
+        self._expand_requested = False
+        self._root = None
+        self.detail.reset()
+        for tree in (self.tree_a, self.tree_b):
+            tree.clear()
+        self._index = {"a": {}, "b": {}}
+        self.lbl_filtered.setText("正在读取目录…")
+        def load(_control: Any, _tell: Any) -> DirNode:
+            root = original.filtered(category)
+            root.load_children()
+            return root
 
-        self._root = self._all_root if category == "all" else difftree.build(files(self._all_root))
+        self._layers.submit(load,
+                            lambda root: self._display_root(root, category),
+                            lambda message: self.lbl_filtered.setText(f"读取目录失败：{message}"))
+
+    def _display_root(self, root: DirNode, category: str) -> None:
+        self._root = root
         self.detail.reset()
         for tree, side in ((self.tree_a, "a"), (self.tree_b, "b")):
             self._fill_top(tree, self._root, side)
-        self.lbl_filtered.setText(f"显示 {self._root.total_files:,} / {self._all_root.total_files:,} 个文件；问题 {self._all_root.total_problems:,} 个")
-        self.expand_problems()
+        text = _filter_text(root, self._all_root, category)
+        self.lbl_filtered.setText(f"{text}；问题 {self._all_root.total_problems:,} 个" if category == "all" else text)
+        if not self._root.loads_on_demand:
+            self.expand_problems()
 
     def _fill_top(self, tree: QTreeWidget, root: DirNode, side: str) -> None:
         tree.clear()
@@ -639,13 +724,37 @@ class DiffTrees(QWidget):
             tree.addTopLevelItem(item)
             self._index[side][node.path] = item
 
-    def _ensure_children(self, tree: QTreeWidget, item: QTreeWidgetItem, side: str) -> None:
+    def _ensure_children(self, tree: QTreeWidget, item: QTreeWidgetItem, side: str) -> bool:
         if item.data(0, Qt.UserRole + 1):
-            return
+            return True
         payload: Any = item.data(0, Qt.UserRole)
         if not payload or payload[0] != "dir":
-            return
+            return False
         node: DirNode = payload[1]
+        if node.loads_on_demand and not node.children_loaded:
+            if item.data(0, Qt.UserRole + 2):
+                return False
+            item.setData(0, Qt.UserRole + 2, True)
+            text = item.text(1)
+            item.setText(1, "正在读取…")
+
+            def loaded(_result: Any) -> None:
+                item.setData(0, Qt.UserRole + 2, False)
+                item.setText(1, text)
+                self._ensure_children(tree, item, side)
+                if self._expand_requested:
+                    item.setExpanded(True)
+                    self._expand_node(tree, node, side)
+                if item.isExpanded():
+                    self._on_expanded(tree, item)
+
+            def failed(message: str) -> None:
+                item.setData(0, Qt.UserRole + 2, False)
+                item.setText(1, text)
+                self.lbl_filtered.setText(f"读取目录失败：{message}")
+
+            self._layers.submit(lambda _control, _tell: node.load_children(), loaded, failed, replace=False)
+            return False
         item.setData(0, Qt.UserRole + 1, True)
 
         for child in node.sorted_dirs():
@@ -656,6 +765,7 @@ class DiffTrees(QWidget):
             child = _file_item(file_node, side, self._names)
             item.addChild(child)
             self._index[side][file_node.path] = child
+        return True
 
     def _folder_target(self, tree: QTreeWidget, item: QTreeWidgetItem) -> Path | None:
         """按右键所在的一侧定位，缺失项目退回该侧最近存在的父目录。"""
@@ -715,7 +825,8 @@ class DiffTrees(QWidget):
 
     def _on_expanded(self, tree: QTreeWidget, item: QTreeWidgetItem) -> None:
         side = "a" if tree is self.tree_a else "b"
-        self._ensure_children(tree, item, side)
+        if not self._ensure_children(tree, item, side):
+            return
         if not self._sync_on() or self._syncing:
             return
         payload = item.data(0, Qt.UserRole)
@@ -787,6 +898,7 @@ class DiffTrees(QWidget):
         """把含问题的文件夹逐层展开（问题多到离谱的目录保持收起）。"""
         if self._root is None:
             return
+        self._expand_requested = True
         for tree, side in ((self.tree_a, "a"), (self.tree_b, "b")):
             self._expand_node(tree, self._root, side)
 
@@ -797,12 +909,12 @@ class DiffTrees(QWidget):
             if child.total_problems > AUTO_EXPAND_LIMIT:
                 continue
             item = self._index[side].get(child.path)
-            if item is None:
+            if item is None or not self._ensure_children(tree, item, side):
                 continue
             item.setExpanded(True)
-            self._ensure_children(tree, item, side)
             self._expand_node(tree, child, side)
 
     def collapse_all(self) -> None:
+        self._expand_requested = False
         for tree in (self.tree_a, self.tree_b):
             tree.collapseAll()

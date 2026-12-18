@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtWidgets import QComboBox, QFrame, QLabel, QListView, QProxyStyle, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget
 
 from .. import verify
@@ -111,3 +111,63 @@ class TaskWorker(QThread):
             # 校验/扫描失败原因五花八门（硬盘掉线、权限、路径），
             # 统一带类型名抛给界面，避免只看到一句没头没尾的文字。
             self.failed.emit(f"{type(exc).__name__}: {exc}" if not str(exc) else str(exc))
+
+
+class BackgroundTasks(QObject):
+    """页面读取任务串行执行；切换请求后丢弃旧结果，不销毁尚在运行的线程。"""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._generation = 0
+        # 队列项依次为请求代次、后台函数、成功回调、失败回调。
+        self._queue: list[tuple[Any, ...]] = []
+        self._active: tuple[Any, ...] | None = None
+        # 必须等 finished 才释放引用并启动下一项，结果信号不代表线程已退出。
+        self._worker: TaskWorker | None = None
+
+    def cancel(self) -> None:
+        """使已排队和正在读取的旧结果失效，后台线程按检查点退出。"""
+        self._generation += 1
+        self._queue.clear()
+        if self._worker is not None:
+            self._worker.control.pause()
+
+    def submit(self, task: Callable, succeeded: Callable, failed: Callable,
+               *, replace: bool = True) -> None:
+        if replace:
+            self.cancel()
+        self._queue.append((self._generation, task, succeeded, failed))
+        self._start()
+
+    def _start(self) -> None:
+        if self._worker is not None or not self._queue or not self.parent().isEnabled():
+            return
+        self._active = self._queue.pop(0)
+        task = self._active[1]
+
+        def read(control: Any, tell: Any) -> Any:
+            control.check()
+            result = task(control, tell)
+            control.check()
+            return result
+
+        worker = TaskWorker(read, self.parent())
+        self._worker = worker
+        worker.succeeded.connect(self._succeeded)
+        worker.failed.connect(self._failed)
+        worker.finished.connect(self._finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _succeeded(self, result: Any) -> None:
+        if self._active and self._active[0] == self._generation and self.parent().isEnabled():
+            self._active[2](result)
+
+    def _failed(self, message: str) -> None:
+        if self._active and self._active[0] == self._generation and self.parent().isEnabled():
+            self._active[3](message)
+
+    def _finished(self) -> None:
+        self._worker = None
+        self._active = None
+        self._start()

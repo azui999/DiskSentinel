@@ -72,7 +72,8 @@ def main() -> int:
     get_logger().info("程序启动")
     # 磁盘读取子进程只需标准库，避免启动子进程时加载整套界面与图形资源。
     from PySide6.QtGui import QFont, QIcon
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    from app.store import StoreIndexError
     from app.ui import theme
     from app.ui.main_window import MainWindow
 
@@ -89,7 +90,13 @@ def main() -> int:
     app.setFont(font)
     app.setStyleSheet(theme.QSS)
 
-    window = MainWindow()
+    try:
+        window = MainWindow()
+    except StoreIndexError as exc:
+        # 初始化期间发现损坏索引时直接解释恢复方式，不启动会覆盖旧档案的空白界面。
+        get_logger().error("启动时硬盘档案索引不可用：%s", exc)
+        QMessageBox.critical(None, "硬盘档案索引不可用", str(exc))
+        return 1
     window.show()
     result = app.exec()
     get_logger().info("程序退出 code=%s", result)

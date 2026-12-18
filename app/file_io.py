@@ -24,6 +24,17 @@ EXCLUDED_DIRS = {
 DEVICE_ERRORS = {15, 21, 55, 64, 1167}
 
 
+def is_excluded_directory(path: str, stat: Any, mount: str) -> bool:
+    """仅排除卷根的已知系统目录，普通子目录即使同名也参与检查。"""
+    name = os.path.basename(os.path.normpath(path)).lower()
+    at_volume_root = os.path.normcase(os.path.dirname(os.path.abspath(path))) == os.path.normcase(os.path.normpath(mount))
+    # 特定 Windows 保留目录，或具有系统属性的已知根目录，才作为排除对象。
+    return at_volume_root and name in EXCLUDED_DIRS and (
+        name in ("$recycle.bin", "system volume information")
+        or bool(getattr(stat, "st_file_attributes", 0) & 0x04)
+    )
+
+
 class IOInterrupted(OSError):
     """设备断联、无进展超时或读取进程退出，整个任务必须中断。"""
 
@@ -125,8 +136,12 @@ def _child(channel: Any) -> None:
                     root = os.path.abspath(args)
                     if not os.path.isdir(root):
                         raise OSError(f"目录无法访问：{root}")
+                    mount = volume_identity(root)["mount"]
+                    if is_excluded_directory(root, os.stat(root, follow_symlinks=False), mount):
+                        raise OSError("所选根目录属于系统排除范围，请选择普通数据目录。")
                     stack, batch, skipped = [root], [], []
-                    scope = {"links": 0, "system_dirs": 0, "empty_dirs": 0, "examples": []}
+                    scope = {"links": 0, "system_dirs": 0, "empty_dirs": 0, "examples": [],
+                             "exclude_rule": "volume-root-system-v1"}
                     while stack:
                         folder = stack.pop()
                         pulse(folder)
@@ -143,7 +158,7 @@ def _child(channel: Any) -> None:
                                             scope["links"] += 1
                                             continue
                                         if entry.is_dir(follow_symlinks=False):
-                                            if entry.name.lower() in EXCLUDED_DIRS:
+                                            if is_excluded_directory(entry.path, stat, mount):
                                                 scope["system_dirs"] += 1
                                                 if len(scope["examples"]) < 20:
                                                     scope["examples"].append(os.path.relpath(entry.path, root))

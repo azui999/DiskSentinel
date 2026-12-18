@@ -14,6 +14,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .paths import project_root
 
@@ -96,6 +97,12 @@ class Snapshot:
     partial: bool = False           # 数据不完整（通常是权限导致）
     needs_admin: bool = False
     notes: list[str] = field(default_factory=list)
+    # 创建时固定 ID，原始 JSON、CSV 和界面多次引用都使用同一值。
+    _snapshot_id: str = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        """保留微秒时间用于排序，并用独立随机标识区分同一时刻生成的快照。"""
+        self._snapshot_id = f"{self.collected_at.strftime('%Y%m%dT%H%M%S.%f')}_{uuid4().hex}"
 
     @property
     def smartctl_version(self) -> str:
@@ -109,7 +116,7 @@ class Snapshot:
 
     @property
     def snapshot_id(self) -> str:
-        return self.collected_at.strftime("%Y%m%dT%H%M%S")
+        return self._snapshot_id
 
 
 # --------------------------------------------------------------------------- #
@@ -463,7 +470,7 @@ def read_snapshot(device: DiskDevice) -> Snapshot:
 
     snapshot = Snapshot(
         device=actual_device,
-        collected_at=datetime.now().replace(microsecond=0),
+        collected_at=datetime.now(),
         exit_status=rc,
         raw=data,
     )

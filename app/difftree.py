@@ -29,6 +29,7 @@ CAT_TEXT = {
     "corrupt": "内容损坏",
     "unreadable": "无法读取",
     "history_changed": "历史内容变化",
+    "history_missing": "历史文件两侧缺失",
 }
 
 # 严重程度：2=数据可能已经坏了（红），1=两侧/现状对不上（橙），0=正常变动（灰蓝）
@@ -44,6 +45,7 @@ SEVERITY = {
     "modified": 0,
     "mtime_diff": 0,
     "history_changed": 0,
+    "history_missing": 1,
 }
 
 
@@ -123,12 +125,43 @@ class DirNode:
     def total_files(self) -> int:
         return len(self.files) + sum(child.total_files for child in self.dirs.values())
 
+    @property
+    def known_total_files(self) -> int | None:
+        """历史目录按层加载时，其后代文件总数可能未知。"""
+        return self.total_files
+
     def sorted_dirs(self) -> list["DirNode"]:
         # 有问题的目录排前面，其余按名字排——用户先看到该处理的东西
         return sorted(self.dirs.values(), key=lambda d: (not d.has_problem, d.name.lower()))
 
     def sorted_files(self) -> list[FileNode]:
         return sorted(self.files.values(), key=lambda f: (not f.has_problem, f.name.lower()))
+
+    @property
+    def loads_on_demand(self) -> bool:
+        """普通结果已在内存中，历史缓存只在展开时读取子目录。"""
+        return False
+
+    def load_children(self) -> None:
+        """普通结果已构建好子节点，缓存节点在此读取当前目录。"""
+
+    @property
+    def children_loaded(self) -> bool:
+        return True
+
+    def filtered(self, category: str) -> DirNode:
+        """按类别保留文件及其所在目录。"""
+        if category == "all":
+            return self
+
+        def matching_files(node: DirNode) -> Iterator[FileNode]:
+            for item in node.files.values():
+                if item.issue == category or (category == "problems" and item.has_problem):
+                    yield item
+            for child in node.dirs.values():
+                yield from matching_files(child)
+
+        return build(matching_files(self))
 
 
 def build(files: Iterable[FileNode]) -> DirNode:
@@ -262,6 +295,10 @@ def load_verify(store, run_id: int) -> DirNode:
             (int(run_id),),
         )
         nodes = {node.path.lower(): node for node in _merge(cur_a, cur_b, issues, with_mtime=True)}
+        # 当前清单的并集不含两侧均缺失的历史路径，仍保留为可定位的问题节点。
+        for row in conn.execute("SELECT path FROM verify_issues WHERE run_id=? AND category='history_missing'", (int(run_id),)):
+            path = row["path"]
+            nodes.setdefault(path.lower(), FileNode(path.rsplit("/", 1)[-1], path, issue="history_missing"))
         for row in conn.execute("SELECT key, side, history_state, previous_sha256 FROM verify_files WHERE verify_run_id=?",
                                 (int(run_id),)):
             node = nodes.get(row["key"])
@@ -355,7 +392,9 @@ def advice(node: FileNode) -> str:
     if node.issue == "size_diff":
         return "同名文件两侧大小不同，可能是复制未完成、文件被截断或主动修改。结合历史指纹和文件内容确认正确版本，不能只按大小决定覆盖方向。"
     if node.issue == "history_changed":
-        return "两侧当前内容一致，但与上次同侧记录不同。请确认是否主动修改或覆盖；不能仅凭历史变化认定损坏。"
+        return "两侧当前内容一致，但与历史参照不同。请核实是否主动修改或覆盖；新校验的未确认变化会持续保留，可在盘对页逐项确认正确版本。不能仅凭变化认定损坏。"
+    if node.issue == "history_missing":
+        return "历史记录中存在此路径，本次两侧均未找到。请核实是否主动删除、移动或改名；这不代表内容已修复。若为误删，请从其他备份恢复后再次校验。提示会持续保留，不能通过确认历史内容变化来接纳删除。"
     if node.issue == "content_diff":
         return (
             "大小相同，但 SHA-256 指纹不同——内容确实不一样。可能是静默损坏"
@@ -428,17 +467,18 @@ def diff_problems(old: DirNode | None, new: DirNode | None) -> list[Change]:
     同一个路径上问题类型变严重（例如"时间不同"变成"内容不同"）也算新问题，
     因为这是用户最需要看到的升级信号。
     """
-    before = problem_map(old)
-    after = problem_map(new)
+    # 与清单主键采用同一大小写规则，显示名称变化不能伪装成问题修复和新增。
+    before = {path.lower(): (path, issue) for path, issue in problem_map(old).items()}
+    after = {path.lower(): (path, issue) for path, issue in problem_map(new).items()}
     changes: list[Change] = []
-    for path, issue in after.items():
-        previous = before.get(path)
+    for key, (path, issue) in after.items():
+        previous = before[key][1] if key in before else None
         if previous is None:
             changes.append(Change(path, issue, "", "new"))
         elif previous != issue:
             changes.append(Change(path, issue, previous, "new"))
-    for path, issue in before.items():
-        if path not in after:
+    for key, (path, issue) in before.items():
+        if key not in after:
             changes.append(Change(path, issue, "", "fixed"))
     changes.sort(key=lambda c: (c.kind != "new", -c.severity, c.path))
     return changes

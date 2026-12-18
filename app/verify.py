@@ -34,18 +34,19 @@ from .pairing import (
     CAT_ONLY_A,
     CAT_ONLY_B,
     CAT_SIZE,
-    DEFAULT_EXCLUDE,
     Pair,
     PairError,
     PairStore,
 )
-from .file_io import IOClient, IOInterrupted
+from .file_io import IOClient, IOInterrupted, is_excluded_directory, volume_identity
 
 ProgressFn = Callable[[dict[str, Any]], None]
 
 CAT_CONTENT = "content_diff"
 CAT_UNREADABLE = "unreadable"
-CATEGORY_EXTRA = {CAT_CONTENT: "内容不同", CAT_UNREADABLE: "无法读取", "history_changed": "历史内容变化"}
+CAT_HISTORY_MISSING = "history_missing"
+CATEGORY_EXTRA = {CAT_CONTENT: "内容不同", CAT_UNREADABLE: "无法读取", "history_changed": "历史内容变化",
+                  CAT_HISTORY_MISSING: "历史文件两侧缺失"}
 
 _READ_BLOCK = 4 << 20      # 4 MB 读块
 
@@ -93,7 +94,7 @@ class VerifyResult:
 
     @property
     def is_clean(self) -> bool:
-        keys = ("only_a", "only_b", "size_diff", "mtime_diff", "content_diff", "unreadable", "history_changed")
+        keys = ("only_a", "only_b", "size_diff", "mtime_diff", "content_diff", "unreadable", "history_changed", CAT_HISTORY_MISSING)
         return not self.errors and all(self.counts.get(k, 0) == 0 for k in keys)
 
 
@@ -142,6 +143,18 @@ CREATE TABLE IF NOT EXISTS verify_files (
     read_in_task  INTEGER NOT NULL DEFAULT 0,         -- 1 = 本任务实际读过或从同任务续跑
     PRIMARY KEY (verify_run_id, side, key)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS verify_issues (
+    run_id INTEGER NOT NULL REFERENCES verify_runs(id) ON DELETE CASCADE,
+    key TEXT NOT NULL, path TEXT NOT NULL, category TEXT NOT NULL,
+    PRIMARY KEY (run_id, key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS verify_references (
+    pair_id INTEGER NOT NULL REFERENCES pairs(id) ON DELETE CASCADE,
+    key TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    accepted_run_id INTEGER NOT NULL,
+    PRIMARY KEY (pair_id, key)
+) WITHOUT ROWID;
 """
 
 
@@ -149,12 +162,14 @@ def ensure_schema(store: PairStore) -> None:
     """建表 + 旧库补列（可重复执行）。"""
     with store.connect() as conn:
         conn.executescript(_VERIFY_SCHEMA)
+        # 历史确认参照独立保存，增量模式仍使用最近完成任务作为复用参照。
+        store._ensure_column(conn, "pairs", "history_reference_ready", "INTEGER NOT NULL DEFAULT 0")
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(verify_runs)")}
         if "incremental" not in columns:
             conn.execute(
                 "ALTER TABLE verify_runs ADD COLUMN incremental INTEGER NOT NULL DEFAULT 0"
             )
-        for name in ("base_run_id", "resumed_files", "removed_files", "error_count"):
+        for name in ("base_run_id", "resumed_files", "removed_files", "error_count", "issues_saved"):
             if name not in columns:
                 conn.execute(f"ALTER TABLE verify_runs ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
         if "history_run_id" not in columns:
@@ -177,6 +192,79 @@ def ensure_schema(store: PairStore) -> None:
             if count:
                 conn.execute("UPDATE verify_runs SET status='incomplete', error_count=? WHERE id=?", (count, row["id"]))
     store.ensure_soft_delete()
+
+
+def _ensure_references(conn: sqlite3.Connection, pair_id: int) -> None:
+    """旧盘对一次性采用每个路径最早的两侧一致指纹，不改写已有运行记录。"""
+    ready = conn.execute("SELECT history_reference_ready FROM pairs WHERE id=?", (pair_id,)).fetchone()
+    if ready is None:
+        raise PairError("冷备对已不存在。")
+    if ready["history_reference_ready"]:
+        return
+    # 按任务先后插入，主键冲突时保留首次一致版本；修复后首次一致的路径也能纳入。
+    conn.execute(
+        "INSERT OR IGNORE INTO verify_references(pair_id, key, sha256, accepted_run_id)"
+        " SELECT vr.pair_id, a.key, a.sha256, vr.id FROM verify_runs vr"
+        " JOIN verify_files a ON a.verify_run_id=vr.id AND a.side='a'"
+        " JOIN verify_files b ON b.verify_run_id=vr.id AND b.side='b' AND b.key=a.key"
+        " WHERE vr.pair_id=? AND vr.status='finished' AND vr.error_count=0"
+        " AND a.error='' AND b.error='' AND length(a.sha256)=64 AND a.sha256=b.sha256 AND a.size=b.size"
+        " ORDER BY vr.id", (pair_id,),
+    )
+    conn.execute("UPDATE pairs SET history_reference_ready=1 WHERE id=?", (pair_id,))
+
+
+def pending_history_changes(store: PairStore, pair_id: int, run_id: int) -> list[dict[str, Any]]:
+    """仅提供所选完整结果里仍未确认、且两侧一致的历史变化文件。"""
+    ensure_schema(store)
+    with store.connect() as conn:
+        _ensure_references(conn, pair_id)
+        rows = conn.execute(
+            "SELECT a.key, a.display, a.sha256 FROM verify_runs vr"
+            " JOIN verify_files a ON a.verify_run_id=vr.id AND a.side='a'"
+            " JOIN verify_files b ON b.verify_run_id=vr.id AND b.side='b' AND b.key=a.key"
+            " JOIN verify_references ref ON ref.pair_id=vr.pair_id AND ref.key=a.key"
+            " WHERE vr.id=? AND vr.pair_id=? AND vr.status='finished' AND vr.error_count=0"
+            " AND a.error='' AND b.error='' AND length(a.sha256)=64 AND a.sha256=b.sha256"
+            " AND a.size=b.size AND ref.sha256<>a.sha256"
+            " AND (a.history_state='changed' OR b.history_state='changed') ORDER BY a.key",
+            (run_id, pair_id),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def accept_history_changes(store: PairStore, pair_id: int, run_id: int, keys: list[str]) -> int:
+    """只确认用户逐项勾选的已保存版本；原结果及历史问题清单保持原样。"""
+    ensure_schema(store)
+    selected = set(keys)
+    if not selected:
+        raise PairError("请先勾选已经核实的文件。")
+    with store.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        latest = conn.execute(
+            "SELECT id FROM verify_runs WHERE pair_id=? AND status='finished' AND error_count=0"
+            " ORDER BY finished DESC, id DESC LIMIT 1", (pair_id,),
+        ).fetchone()
+        if latest is None or latest["id"] != run_id:
+            raise PairError("内容校验记录已更新，请刷新后确认最新结果。")
+        # 在同一事务重新核对可确认集合，不能接受已失效或两侧不同的文件。
+        rows = conn.execute(
+            "SELECT a.key, a.sha256 FROM verify_files a"
+            " JOIN verify_files b ON b.verify_run_id=a.verify_run_id AND b.side='b' AND b.key=a.key"
+            " JOIN verify_references ref ON ref.pair_id=? AND ref.key=a.key"
+            " WHERE a.verify_run_id=? AND a.side='a' AND a.error='' AND b.error=''"
+            " AND length(a.sha256)=64 AND a.sha256=b.sha256 AND a.size=b.size"
+            " AND ref.sha256<>a.sha256 AND (a.history_state='changed' OR b.history_state='changed')",
+            (pair_id, run_id),
+        )
+        available = {row["key"]: row["sha256"] for row in rows if row["key"] in selected}
+        if selected != available.keys():
+            raise PairError("所选文件的确认状态已变化，请重新打开确认窗口。")
+        conn.executemany(
+            "UPDATE verify_references SET sha256=?, accepted_run_id=? WHERE pair_id=? AND key=?",
+            ((sha, run_id, pair_id, key) for key, sha in available.items()),
+        )
+    return len(available)
 
 
 # --------------------------------------------------------------------------- #
@@ -218,6 +306,9 @@ def _walk(root: str, control: Control | None = None) -> tuple[list[tuple[str, st
     root_path = os.path.abspath(root)
     if not os.path.isdir(root_path):
         raise PairError(f"无法访问：{root_path}")
+    mount = volume_identity(root_path)["mount"]
+    if is_excluded_directory(root_path, os.stat(root_path, follow_symlinks=False), mount):
+        raise PairError("所选根目录属于系统排除范围，请选择普通数据目录。")
     entries: list[tuple[str, str, int, int]] = []
     skipped: list[str] = []
     stack = [root_path]
@@ -236,14 +327,14 @@ def _walk(root: str, control: Control | None = None) -> tuple[list[tuple[str, st
                     if control:
                         control.check()
                     try:
-                        if entry.is_symlink():
+                        stat = entry.stat(follow_symlinks=False)
+                        if entry.is_symlink() or getattr(stat, "st_reparse_tag", 0) in (0xA0000003, 0xA000000C):
                             continue
                         if entry.is_dir(follow_symlinks=False):
-                            if entry.name.lower() in DEFAULT_EXCLUDE:
+                            if is_excluded_directory(entry.path, stat, mount):
                                 continue
                             stack.append(entry.path)
                             continue
-                        stat = entry.stat(follow_symlinks=False)
                     except OSError as exc:
                         skipped.append(f"{entry.path}\t{exc.strerror or exc}")
                         continue
@@ -283,6 +374,7 @@ def verify_pair(
     run_id = 0
     stats: dict[str, dict[str, Any]] = {}
     try:
+        _ensure_references(conn, pair.id)
         latest = conn.execute(
             "SELECT id FROM verify_runs WHERE pair_id=? AND status='finished' AND error_count=0"
             " ORDER BY finished DESC, id DESC LIMIT 1", (pair.id,),
@@ -292,6 +384,7 @@ def verify_pair(
             raise PairError("还没有完整完成的内容记录，请先运行完整内容校验。")
         result.base_run_id = latest_id if incremental else 0
         result.history_run_id = latest_id
+        result.scope["history_reference"] = "confirmed"
         if not resume:
             # 明确选择从头校验后，旧断点保留在历史里，但不再自动复用。
             conn.execute("UPDATE verify_runs SET status='abandoned' WHERE pair_id=?"
@@ -355,6 +448,7 @@ def verify_pair(
         control.check()
         tell({"phase": "history", "files": 0})
         _record_history(conn, run_id, result, control, tell)
+        _record_missing(conn, run_id, result, control)
         _compare(conn, run_id, result, tell, control)
         result.seconds = time.perf_counter() - started
         _finish_run(conn, run_id, result, stats, status="incomplete" if result.errors else "finished")
@@ -388,7 +482,7 @@ def _load_reusable_hashes(
     if incremental:
         baseline = {
             (row["side"], row["key"]): row for row in conn.execute(
-                "SELECT side, key, sha256, size, mtime_ns, error FROM verify_files WHERE verify_run_id=?",
+                "SELECT side, key, sha256, size, mtime_ns, error, history_state FROM verify_files WHERE verify_run_id=?",
                 (base_run_id,),
             )
         }
@@ -398,7 +492,8 @@ def _load_reusable_hashes(
             other = baseline.get(("b" if side == "a" else "a", key))
             if (other is None or row["error"] or other["error"] or len(row["sha256"]) != 64
                     or len(other["sha256"]) != 64 or row["size"] != other["size"]
-                    or row["sha256"] != other["sha256"]):
+                    or row["sha256"] != other["sha256"] or row["history_state"] == "changed"
+                    or other["history_state"] == "changed"):
                 problems.add(key)
             if (side, key) not in present:
                 forced.add(key)
@@ -517,20 +612,25 @@ def _record_history(conn: sqlite3.Connection, run_id: int, result: VerifyResult,
     rows = conn.execute(
         "SELECT now.side, now.key, now.sha256, now.error, now.read_in_task,"
         " CASE WHEN old.error='' THEN old.sha256 ELSE '' END AS old_sha,"
-        " CASE WHEN other.error='' THEN other.sha256 ELSE '' END AS other_sha"
+        " CASE WHEN other.error='' THEN other.sha256 ELSE '' END AS other_sha, ref.sha256 AS reference_sha"
         " FROM verify_files now LEFT JOIN verify_files old"
         " ON old.verify_run_id=? AND old.side=now.side AND old.key=now.key"
         " LEFT JOIN verify_files other ON other.verify_run_id=old.verify_run_id"
         # 明确另一侧等值条件，命中 (run, side, key) 主键，避免每个文件都遍历整侧清单。
         " AND other.key=old.key AND other.side=CASE old.side WHEN 'a' THEN 'b' ELSE 'a' END"
-        " WHERE now.verify_run_id=?", (result.history_run_id, run_id),
+        " LEFT JOIN verify_references ref ON ref.key=now.key"
+        " AND ref.pair_id=(SELECT pair_id FROM verify_runs WHERE id=?)"
+        " WHERE now.verify_run_id=?", (result.history_run_id, run_id, run_id),
     )
     last_report = time.monotonic()
     for index, row in enumerate(rows, 1):
         control.check()
-        previous = row["old_sha"] or ""
+        previous = row["reference_sha"] or row["old_sha"] or ""
         if row["error"] or not row["sha256"]:
             state = "unreadable"
+        elif row["reference_sha"] and previous != row["sha256"]:
+            # 不以最近一次结果覆盖已确认指纹；增量继承也不能消除尚未确认的变化。
+            state = "changed"
         elif not row["read_in_task"]:
             state = "not_read"
         elif not previous:
@@ -546,6 +646,33 @@ def _record_history(conn: sqlite3.Connection, run_id: int, result: VerifyResult,
         if tell and time.monotonic() - last_report >= 0.5:
             tell({"phase": "history", "files": index})
             last_report = time.monotonic()
+    conn.commit()
+
+
+def _record_missing(conn: sqlite3.Connection, run_id: int, result: VerifyResult, control: Control) -> None:
+    """保存本次共同缺失的历史路径；历史重放只读该快照，不使用未来的参照。"""
+    result.scope["history_missing_checked"] = not bool(result.errors)
+    if result.errors:
+        # 权限、掉线或结束复查异常可能造成清单不全，不能据此认定文件已删除。
+        return
+    rows = conn.execute(
+        "WITH known AS ("
+        " SELECT ref.key, COALESCE(a.display, ref.key) AS path FROM verify_references ref"
+        " LEFT JOIN verify_files a ON a.verify_run_id=ref.accepted_run_id AND a.side='a' AND a.key=ref.key"
+        " WHERE ref.pair_id=(SELECT pair_id FROM verify_runs WHERE id=?)"
+        " UNION ALL SELECT key, display FROM verify_files WHERE verify_run_id=?"
+        " UNION ALL SELECT key, path FROM verify_issues WHERE run_id=? AND category='history_missing'"
+        ") SELECT known.key, MIN(known.path) AS path FROM known"
+        " WHERE NOT EXISTS (SELECT 1 FROM verify_files cur WHERE cur.verify_run_id=? AND cur.side='a' AND cur.key=known.key)"
+        " AND NOT EXISTS (SELECT 1 FROM verify_files cur WHERE cur.verify_run_id=? AND cur.side='b' AND cur.key=known.key)"
+        " GROUP BY known.key",
+        (run_id, result.history_run_id, result.history_run_id, run_id, run_id),
+    )
+    for row in rows:
+        control.check()
+        # 上次只有一侧存在或两侧不同的路径同样保留，移除不等于内容修复。
+        conn.execute("INSERT INTO verify_issues(run_id, key, path, category) VALUES(?,?,?,?)",
+                     (run_id, row["key"], row["path"], CAT_HISTORY_MISSING))
     conn.commit()
 
 
@@ -630,6 +757,15 @@ def _compare(
             fa = ca.fetchone()
             fb = cb.fetchone()
 
+    # 这些路径不在当前任一侧清单中，需从本次已保存的问题快照单独补入。
+    for row in conn.execute("SELECT path FROM verify_issues WHERE run_id=? AND category=?",
+                            (run_id, CAT_HISTORY_MISSING)):
+        if control:
+            control.check()
+        result.counts[CAT_HISTORY_MISSING] = result.counts.get(CAT_HISTORY_MISSING, 0) + 1
+        result.rows.append({"category": CAT_HISTORY_MISSING, "path": row["path"],
+                            "size_a": -1, "size_b": -1, "sha_a": "", "sha_b": ""})
+
 
 def _finish_run(
     conn: sqlite3.Connection,
@@ -638,6 +774,20 @@ def _finish_run(
     stats: dict[str, dict[str, Any]],
     status: str,
 ) -> None:
+    if status in ("finished", "incomplete"):
+        # 比对已得出问题清单，随运行结果一起提交，历史页可直接读取。
+        from .history_details import save_issues
+        save_issues(conn, "verify", run_id, result.rows)
+    if status == "finished":
+        # 新路径首次两侧一致时建立参照；已有参照只能由用户明确确认后更新。
+        conn.execute(
+            "INSERT OR IGNORE INTO verify_references(pair_id, key, sha256, accepted_run_id)"
+            " SELECT vr.pair_id, a.key, a.sha256, vr.id FROM verify_runs vr"
+            " JOIN verify_files a ON a.verify_run_id=vr.id AND a.side='a'"
+            " JOIN verify_files b ON b.verify_run_id=vr.id AND b.side='b' AND b.key=a.key"
+            " WHERE vr.id=? AND a.error='' AND b.error='' AND length(a.sha256)=64"
+            " AND a.sha256=b.sha256 AND a.size=b.size", (run_id,),
+        )
     for message in result.errors:
         get_logger().warning("校验异常详情 run=%s status=%s %s", run_id, status, message)
     conn.execute(
@@ -744,11 +894,19 @@ def pending_run(store: PairStore, pair_id: int, incremental: bool) -> dict[str, 
 def scope_text(scope: dict[str, Any]) -> str:
     """主动排除与异常分开说明；空目录不参与文件校验。"""
     parts = ["范围：普通文件；不单独比较空文件夹，不跟随符号链接或目录联接；跳过系统目录。"]
+    if scope.get("history_reference") == "confirmed":
+        parts.append("历史内容变化与已确认指纹比较，未经逐项确认不会因再次校验自动消失；增量复用仍参照最近完成记录。")
+    if scope.get("history_missing_checked") is False:
+        parts.append("本次存在异常，未判定历史文件是否从两侧共同丢失；请排除异常后重新校验。")
+    elif scope.get("history_missing_checked"):
+        parts.append("历史文件两侧缺失会持续保留提示，恢复文件后重新校验；移除或改名不等于内容修复。")
     for side in ("a", "b"):
         if side not in scope:
             parts.append(f"{side.upper()}：该历史记录未保存排除项统计。")
             continue
         info = scope.get(side, {})
+        if info.get("exclude_rule") == "volume-root-system-v1":
+            parts.append(f"{side.upper()}：仅排除卷根的已知系统目录，普通同名子目录参与检查。")
         parts.append(f"{side.upper()}：排除系统目录 {info.get('system_dirs', 0)} 个、链接 {info.get('links', 0)} 个、空目录 {info.get('empty_dirs', 0)} 个")
         if info.get("examples"):
             parts.append("排除示例：" + "、".join(info["examples"]))
@@ -758,11 +916,11 @@ def scope_text(scope: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
-def run_rows(store: PairStore, run_id: int) -> list[dict[str, Any]]:
+def run_rows(store: PairStore, run_id: int, *, control: Control | None = None) -> list[dict[str, Any]]:
     """事后重算某次内容校验的差异明细（历史报告用）。只读数据库，不碰磁盘。"""
     result = VerifyResult()
     with store.connect() as conn:
-        _compare(conn, int(run_id), result, lambda _info: None)
+        _compare(conn, int(run_id), result, lambda _info: None, control)
     return result.rows
 
 
@@ -772,8 +930,10 @@ def all_runs(store: PairStore, limit: int = 200) -> list[dict[str, Any]]:
     with store.connect() as conn:
         rows = conn.execute(
             "SELECT vr.*, p.name AS pair_name, base.finished AS reference_timestamp,"
+            # 已有最终统计时直接使用，未完成或缺少统计的旧记录从明细补算。
+            " CASE WHEN vr.status='finished' AND vr.hashed_files + vr.reused_files > 0 THEN 0 ELSE"
             " (SELECT COUNT(*) FROM verify_files vf WHERE vf.verify_run_id=vr.id"
-            " AND vf.read_in_task=1 AND vf.error='' AND length(vf.sha256)=64) AS saved_files FROM verify_runs vr"
+            " AND vf.read_in_task=1 AND vf.error='' AND length(vf.sha256)=64) END AS saved_files FROM verify_runs vr"
             " JOIN pairs p ON p.id = vr.pair_id"
             " LEFT JOIN verify_runs base ON base.id = vr.base_run_id"
             " WHERE p.deleted_at='' ORDER BY vr.id DESC LIMIT ?",
