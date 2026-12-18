@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sys
 import traceback
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -27,6 +28,12 @@ def _install_excepthook() -> None:
 
     def hook(exc_type, exc, tb) -> None:  # noqa: ANN001
         text = "".join(traceback.format_exception(exc_type, exc, tb))
+        try:
+            from app.runtime_log import get_logger
+            get_logger().error("未捕获的程序异常", exc_info=(exc_type, exc, tb))
+        except Exception:
+            # 项目模块导入失败时，继续使用下面的标准库日志兜底。
+            pass
         log = _error_log_path()
         try:
             log.parent.mkdir(parents=True, exist_ok=True)
@@ -48,11 +55,21 @@ def _install_excepthook() -> None:
 
     sys.excepthook = hook
 
+    def thread_hook(args) -> None:
+        """普通 Python 后台线程的未捕获异常也保留堆栈。"""
+        from app.runtime_log import get_logger
+        get_logger().error("线程异常：%s", args.thread.name if args.thread else "未知线程",
+                           exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+
+    threading.excepthook = thread_hook
+
 
 _install_excepthook()
 
 
 def main() -> int:
+    from app.runtime_log import get_logger
+    get_logger().info("程序启动")
     # 磁盘读取子进程只需标准库，避免启动子进程时加载整套界面与图形资源。
     from PySide6.QtGui import QFont, QIcon
     from PySide6.QtWidgets import QApplication
@@ -74,7 +91,9 @@ def main() -> int:
 
     window = MainWindow()
     window.show()
-    return app.exec()
+    result = app.exec()
+    get_logger().info("程序退出 code=%s", result)
+    return result
 
 
 if __name__ == "__main__":

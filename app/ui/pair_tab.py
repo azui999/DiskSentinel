@@ -27,6 +27,7 @@ from .. import difftree, pairing, verify
 from ..pairing import CompareResult, Pair, PairStore
 from ..verify import VerifyResult
 from ..file_io import IOClient, STALL_TIMEOUT_SECONDS
+from ..runtime_log import get_logger
 from . import theme
 from .changes_dialog import ChangesDialog
 from .common import CountCard, StyledComboBox, TaskWorker, fmt_size as _fmt_size
@@ -141,6 +142,8 @@ class PairTab(QWidget):
         self._result_record: dict[str, Any] | None = None
         self._content_reference: dict[str, Any] | None = None
         self._incremental_mode = False
+        # 身份准备时在后台统计断点；点击开始时不在界面线程遍历缓存清单。
+        self._prepared_pending: dict[bool, Any] = {}
         self._build_ui()
         self._reload()
 
@@ -352,6 +355,7 @@ class PairTab(QWidget):
         progress_row = QHBoxLayout()
         self.progress_label = QLabel("")
         self.progress_label.setObjectName("Muted")
+        self.progress_label.setWordWrap(True)
         progress_row.addWidget(self.progress_label, 1)
         self.btn_pause = QPushButton("暂停并保存进度")
         self.btn_pause.clicked.connect(self.on_pause)
@@ -481,7 +485,14 @@ class PairTab(QWidget):
         self.idle_space.setVisible(not has_result)
         recommend_compare = not last
         if last:
-            self.lbl_next.setText("补复制或修复后，可用【增量内容校验】确认；定期排查长期存放的数据问题，请使用【完整内容校验】。")
+            if last.get("error_count"):
+                self.lbl_next.setText(
+                    "上次流程已结束，但存在读取或扫描异常，尚未完整完成。请查看【检查说明】并继续完整校验；"
+                    + ("增量校验可用，参照此前无读取异常的完成记录。" if self._content_reference else
+                       "增量暂不可用：需要先完成一次无读取异常的内容校验。")
+                )
+            else:
+                self.lbl_next.setText("补复制或修复后，可用【增量内容校验】确认；定期排查长期存放的数据问题，请使用【完整内容校验】。")
             mode = "增量内容校验 · 其余沿用历史" if last.get("incremental") else "完整内容校验"
             self.result_label.setText(f"当前展示：{mode} · {str(last['timestamp'])[:19]}")
             runs = verify.recent_runs(self.store, pair.id, 2)
@@ -512,7 +523,10 @@ class PairTab(QWidget):
                     button.setText("继续增量校验" if incremental else "继续完整校验")
                     pending.append(f"{'增量' if incremental else '完整'}校验 {record['started']}，已保存 {record['saved_files']:,} 个文件")
             if pending:
-                self.lbl_next.setText("发现未完成任务：" + "；".join(pending) + "。点击对应按钮选择继续或从头开始。")
+                self.lbl_next.setText(
+                    "发现未完成任务：" + "；".join(pending) + "。点击对应按钮选择继续或从头开始。"
+                    + ("增量暂不可用：尚无完整完成且无读取异常的内容记录。" if self._content_reference is None else "")
+                )
 
     def _recommend_check(self, structural: bool, incremental: bool | None = None) -> None:
         """突出当前建议操作，暂停后可以把重点切换到继续校验。"""
@@ -573,6 +587,7 @@ class PairTab(QWidget):
             else:
                 root, source = difftree.load_compare(self.store, record["run_id"]), "结构比对"
         except Exception:  # noqa: BLE001 - 库损坏时不能让整个页面挂掉
+            get_logger().exception("加载盘对结果树失败 pair=%s", pair.id)
             root, source = None, ""
         finally:
             QApplication.restoreOverrideCursor()
@@ -653,7 +668,11 @@ class PairTab(QWidget):
 
         def resolve(control: Any, tell: Any) -> Any:
             with IOClient(control, tell) as reader:
-                return reader.resolve(pair)
+                resolved = reader.resolve(pair)
+            tell({"phase": "prepare"})
+            pending = {mode: verify.pending_run(self.store, pair.id, mode) for mode in (False, True)}
+            control.check()
+            return resolved, pending
 
         worker = VerifyWorker(resolve, self)
         worker.progress_data.connect(self._on_verify_progress)
@@ -664,9 +683,10 @@ class PairTab(QWidget):
         self._worker = worker
         worker.start()
 
-    def _on_pair_ready(self, pair: Pair, resolved: list[Any], callback: Any) -> None:
+    def _on_pair_ready(self, pair: Pair, prepared: Any, callback: Any) -> None:
         if not self.isEnabled():
             return
+        resolved, self._prepared_pending = prepared
         self._set_busy(False)
         first = not pair.identity_a or not pair.identity_b
         moved = resolved[0][0] != pair.path_a or resolved[1][0] != pair.path_b
@@ -700,8 +720,12 @@ class PairTab(QWidget):
         except Exception as exc:
             self._warn(f"保存硬盘身份失败：{exc}")
             return
-        self._reload(select_id=pair.id)
-        callback(self.current_pair())
+        # 身份确认只更新路径与卷信息，避免每次开始都重新读取、构建整盘历史文件树。
+        for side, (path, identity) in zip(("a", "b"), resolved):
+            setattr(pair, f"path_{side}", path)
+            setattr(pair, f"identity_{side}", identity)
+            getattr(self, f"lbl_path_{side}").setText(path)
+        callback(pair)
 
     def on_new(self) -> None:
         if self._busy:
@@ -846,13 +870,13 @@ class PairTab(QWidget):
         if pair is None:
             self._prepare_pair(lambda ready: self._start_verify(incremental=incremental, pair=ready))
             return
-        reference = verify.last_verify(self.store, pair.id, successful_only=True) if incremental else None
+        reference = self._content_reference if incremental else None
         if incremental and reference is None:
             self._warn("请先完成一次完整内容校验，再使用增量校验检查新增、变动和修复后的文件。")
             return
         mode = "增量内容校验" if incremental else "完整内容校验"
         resume = True
-        pending = verify.pending_run(self.store, pair.id, incremental)
+        pending = self._prepared_pending.get(incremental)
         if pending:
             choice = QMessageBox(self)
             choice.setWindowTitle("发现未完成校验")
@@ -919,7 +943,15 @@ class PairTab(QWidget):
 
     def _on_verify_progress(self, info: dict[str, Any]) -> None:
         phase = info.get("phase")
-        if phase == "stalled":
+        if phase == "prepare":
+            self.progress_label.setText("正在读取上次校验状态与断点…")
+        elif phase in ("cache", "save"):
+            self.progress_bar.setRange(0, 0)
+            self.progress_label.setText("正在核对可沿用的历史指纹与断点…" if phase == "cache" else "正在保存本次文件清单与断点…")
+        elif phase == "history":
+            self.progress_bar.setRange(0, 0)
+            self.progress_label.setText(f"文件读取已结束，正在核对历史内容变化… 已处理 {info.get('files', 0):,} 个文件")
+        elif phase == "stalled":
             self.progress_label.setText(
                 f"{str(info.get('side', '')).upper()} 侧疑似无响应，已 {info.get('idle', 0)} 秒无进展；"
                 f"可暂停，持续 {STALL_TIMEOUT_SECONDS} 秒无进展将自动中断。\n{info.get('path', '')}"
@@ -952,6 +984,7 @@ class PairTab(QWidget):
                 f"正在校验 {side} 侧 · {_fmt_size(done)} / {_fmt_size(total)}"
                 f" · {rate/1e6:.0f} MB/s · 剩余约 {eta_text}"
                 f" · 已沿用 {info.get('reused', 0):,} 个"
+                f"\n当前文件：{info.get('path', '')}"
             )
         elif phase == "compare":
             self.progress_label.setText("正在比对…")
@@ -961,6 +994,12 @@ class PairTab(QWidget):
         self.progress_box.hide()
         # 使用已保存的新记录统一刷新统计、树和读取范围，历史报告保持原样。
         self._refresh_detail()
+        mode = "增量内容校验" if result.incremental else "完整内容校验"
+        if result.errors:
+            conclusion = f"{mode}流程已结束，但有 {len(result.errors):,} 条异常，尚未完整完成。请查看【检查说明】并继续校验。"
+        else:
+            conclusion = f"{mode}已完成，结果已保存。" + ("未发现差异。" if result.is_clean else "发现差异，请查看下方明细。")
+        self.status_label.setText(conclusion + "\n" + self.status_label.text())
 
     def _on_verify_paused(self) -> None:
         preparing_or_scan = self._activity_text.startswith(("结构", "确认"))
@@ -996,6 +1035,9 @@ class PairTab(QWidget):
         box.exec()
 
     def _set_busy(self, busy: bool) -> None:
+        if busy:
+            # 取消开始确认后恢复原提示，避免空闲页面仍显示“正在检查”。
+            self._idle_guide = self.lbl_next.text()
         self._busy = busy
         self.btn_compare.setEnabled(not busy)
         self.btn_verify.setEnabled(not busy)
@@ -1016,9 +1058,8 @@ class PairTab(QWidget):
             self.progress_box.show()
         else:
             self.progress_box.hide()
-            self.btn_verify.setText("完整内容校验")
-            self.btn_incremental.setText("增量内容校验")
-            self._update_workflow()
+            self.lbl_next.setText(getattr(self, "_idle_guide", self.lbl_next.text()))
+            # 完成回调会统一刷新结果；准备结束时避免重复查询断点和历史记录阻塞界面。
         self.activity.emit(self._activity_text if busy else "")
 
     # ------------------------------------------------------------------ #

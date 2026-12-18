@@ -7,6 +7,7 @@ from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import QComboBox, QFrame, QLabel, QListView, QProxyStyle, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget
 
 from .. import verify
+from ..runtime_log import get_logger
 from . import theme
 
 
@@ -96,12 +97,17 @@ class TaskWorker(QThread):
         self.control = verify.Control()
 
     def run(self) -> None:  # noqa: D102
+        logger = get_logger()
         try:
+            logger.info("后台任务开始：%s", self._task)
             result = self._task(self.control, self.progress_data.emit)
+            logger.info("后台任务结束：%s", self._task)
             self.succeeded.emit(result)
         except verify.Paused:
+            logger.info("后台任务已暂停：%s", self._task)
             self.paused.emit()
         except Exception as exc:  # noqa: BLE001
+            logger.exception("后台任务异常：%s", self._task)
             # 校验/扫描失败原因五花八门（硬盘掉线、权限、路径），
             # 统一带类型名抛给界面，避免只看到一句没头没尾的文字。
             self.failed.emit(f"{type(exc).__name__}: {exc}" if not str(exc) else str(exc))

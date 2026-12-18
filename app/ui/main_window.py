@@ -47,6 +47,7 @@ from ..store import Store
 from . import theme
 from .common import StyledComboBox
 from .recycle_bin import RecycleBinDialog
+from .log_viewer import LogViewerDialog
 from .health_report import OverallHealthReport, report_html
 
 pg.setConfigOptions(antialias=True, background="#ffffff", foreground="#6b7280")
@@ -198,6 +199,7 @@ class MainWindow(QMainWindow):
         self._user_pick = False
         self._last_report: report.Report | None = None
         self._backup_worker: Worker | None = None
+        self._log_dialog: LogViewerDialog | None = None
         # 会话检测状态与历史快照分开，旧的良好记录不能代表本次读取已经成功。
         self._checked_this_session: dict[str, str] = {}
         self._collection_errors: dict[str, str] = {}
@@ -1100,6 +1102,13 @@ class MainWindow(QMainWindow):
         return page
 
     def _build_status_widgets(self) -> None:
+        # 日志入口位于备份按钮左侧，与其他底部入口使用相同样式。
+        self.btn_logs = QPushButton("软件日志")
+        self.btn_logs.setObjectName("LinkButton")
+        self.btn_logs.setCursor(Qt.PointingHandCursor)
+        self.btn_logs.setToolTip("按时间倒序查看运行日志，支持级别过滤和内容搜索")
+        self.btn_logs.clicked.connect(self._open_logs)
+        self.statusBar().addPermanentWidget(self.btn_logs)
         # 底部右侧：备份数据 / 回收站 / 数据目录。都是低频操作，放这里不占顶部空间。
         self.btn_backup = QPushButton("备份数据")
         self.btn_backup.setObjectName("LinkButton")
@@ -1128,6 +1137,15 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self.lbl_smartctl)
 
         self._refresh_recycle_badge()
+
+    def _open_logs(self) -> None:
+        """复用日志窗口，关闭后仍由主窗口管理后台读取线程的生命周期。"""
+        if self._log_dialog is None:
+            self._log_dialog = LogViewerDialog(self)
+        self._log_dialog.refresh()
+        self._log_dialog.show()
+        self._log_dialog.raise_()
+        self._log_dialog.activateWindow()
 
     def _recycle_count(self) -> int:
         try:

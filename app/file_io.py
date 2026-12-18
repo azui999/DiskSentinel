@@ -10,6 +10,7 @@ import multiprocessing
 import os
 import time
 from typing import Any
+from .runtime_log import get_logger
 
 
 # 按“最后一次真实读取/扫描进展”计时，大文件持续有进展时不会触发超时。
@@ -264,8 +265,11 @@ class IOClient:
                 raise IOInterrupted("磁盘读取进程意外结束，已保存的进度可继续。") from exc
             idle = time.monotonic() - last_progress
             if idle >= STALL_TIMEOUT_SECONDS:
+                get_logger().error("磁盘读取超时 command=%s side=%s idle=%.0f path=%s", command, side, idle, path)
                 raise IOInterrupted(f"{side.upper()} 侧持续 {int(idle)} 秒无读取进展，任务已中断：{path}")
             if idle >= STALL_NOTICE_SECONDS and time.monotonic() - notice >= 1:
+                if notice == 0:
+                    get_logger().warning("磁盘读取无进展 command=%s side=%s path=%s", command, side, path)
                 notice = time.monotonic()
                 self.tell({"phase": "stalled", "side": side, "path": path, "idle": int(idle)})
 

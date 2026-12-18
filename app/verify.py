@@ -24,6 +24,7 @@ import os
 import sqlite3
 import threading
 import time
+from .runtime_log import get_logger
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable
@@ -264,7 +265,18 @@ def verify_pair(
 ) -> VerifyResult:
     """两侧扫描、读取、历史比对和结束复查；异常任务不成为成功参照。"""
     ensure_schema(store)
-    tell = progress or (lambda _info: None)
+    send_progress = progress or (lambda _info: None)
+    last_phase, last_log = "", 0.0
+
+    def tell(info: dict[str, Any]) -> None:
+        """阶段变化及每分钟记录一次进展，定位停在读盘还是数据库处理。"""
+        nonlocal last_phase, last_log
+        phase = info.get("phase", "")
+        now = time.monotonic()
+        if phase != last_phase or now - last_log >= 60:
+            get_logger().info("校验进展 pair=%s %s", pair.id, info)
+            last_phase, last_log = phase, now
+        send_progress(info)
     started = time.perf_counter()
     result = VerifyResult(incremental=incremental)
     conn = store.connect()
@@ -291,6 +303,8 @@ def verify_pair(
         )
         run_id = int(cur.lastrowid or 0)
         conn.commit()
+        get_logger().info("内容校验开始 pair=%s run=%s incremental=%s resume=%s A=%s B=%s",
+                          pair.id, run_id, incremental, resume, pair.path_a, pair.path_b)
         with IOClient(control, tell) as reader:
             reader.check_identity(pair)
             scanned = {}
@@ -301,7 +315,9 @@ def verify_pair(
                 stats[side] = {"files": len(entries), "bytes": sum(e[2] for e in entries), "skipped": skipped}
                 result.scope[side] = scope
                 result.errors.extend(f"{side.upper()}：{message}" for message in skipped)
+            tell({"phase": "cache"})
             reuse = _load_reusable_hashes(conn, pair.id, incremental, result.base_run_id, latest_id, run_id, scanned)
+            tell({"phase": "save"})
             # 开始读取前即保存两侧清单及有效断点，崩溃不会丢失尚未处理的另一侧旧进度。
             for side, entries in scanned.items():
                 conn.executemany(
@@ -337,11 +353,19 @@ def verify_pair(
                 result.errors.extend(f"{side.upper()} 侧结束复查：{message}" for message in skipped)
             reader.check_identity(pair)
         control.check()
-        _record_history(conn, run_id, result, control)
+        tell({"phase": "history", "files": 0})
+        _record_history(conn, run_id, result, control, tell)
         _compare(conn, run_id, result, tell, control)
         result.seconds = time.perf_counter() - started
         _finish_run(conn, run_id, result, stats, status="incomplete" if result.errors else "finished")
+        get_logger().info("内容校验结束 run=%s status=%s seconds=%.1f counts=%s errors=%s read=%s reused=%s",
+                          run_id, "incomplete" if result.errors else "finished", result.seconds,
+                          result.counts, len(result.errors), result.hashed_files, result.reused_files)
     except BaseException as exc:
+        get_logger().log(20 if isinstance(exc, Paused) else 40,
+                         "内容校验中断 pair=%s run=%s reason=%s", pair.id, run_id,
+                         "用户暂停" if isinstance(exc, Paused) else str(exc),
+                         exc_info=not isinstance(exc, Paused))
         if run_id:
             # 先保存已提交结果；正在读取或尚未入库的文件下次重读。
             result.seconds = time.perf_counter() - started
@@ -463,6 +487,7 @@ def _verify_side(
             result.hashed_files += 1
             if error:
                 result.errors.append(f"{side.upper()}：{display}\t{error}")
+                get_logger().warning("文件读取失败 run=%s side=%s path=%s error=%s", run_id, side, display, error)
             else:
                 result.read_bytes += size
                 read_done += size
@@ -486,7 +511,8 @@ def _verify_side(
               "eta": max(0, read_total - read_processed) / max(rate, 1), "reused": result.reused_files})
 
 
-def _record_history(conn: sqlite3.Connection, run_id: int, result: VerifyResult, control: Control) -> None:
+def _record_history(conn: sqlite3.Connection, run_id: int, result: VerifyResult, control: Control,
+                    tell: ProgressFn | None = None) -> None:
     """比较同一侧的历史 SHA；只描述变化，不推断哪一份是正确版本。"""
     rows = conn.execute(
         "SELECT now.side, now.key, now.sha256, now.error, now.read_in_task,"
@@ -495,10 +521,12 @@ def _record_history(conn: sqlite3.Connection, run_id: int, result: VerifyResult,
         " FROM verify_files now LEFT JOIN verify_files old"
         " ON old.verify_run_id=? AND old.side=now.side AND old.key=now.key"
         " LEFT JOIN verify_files other ON other.verify_run_id=old.verify_run_id"
-        " AND other.key=old.key AND other.side<>old.side"
+        # 明确另一侧等值条件，命中 (run, side, key) 主键，避免每个文件都遍历整侧清单。
+        " AND other.key=old.key AND other.side=CASE old.side WHEN 'a' THEN 'b' ELSE 'a' END"
         " WHERE now.verify_run_id=?", (result.history_run_id, run_id),
     )
-    for row in rows:
+    last_report = time.monotonic()
+    for index, row in enumerate(rows, 1):
         control.check()
         previous = row["old_sha"] or ""
         if row["error"] or not row["sha256"]:
@@ -515,6 +543,9 @@ def _record_history(conn: sqlite3.Connection, run_id: int, result: VerifyResult,
         conn.execute("UPDATE verify_files SET previous_sha256=?, history_state=?"
                      " WHERE verify_run_id=? AND side=? AND key=?",
                      (previous, state, run_id, row["side"], row["key"]))
+        if tell and time.monotonic() - last_report >= 0.5:
+            tell({"phase": "history", "files": index})
+            last_report = time.monotonic()
     conn.commit()
 
 
@@ -607,6 +638,8 @@ def _finish_run(
     stats: dict[str, dict[str, Any]],
     status: str,
 ) -> None:
+    for message in result.errors:
+        get_logger().warning("校验异常详情 run=%s status=%s %s", run_id, status, message)
     conn.execute(
         "UPDATE verify_runs SET status=?, finished=?, counts_json=?,"
         " reused_files=?, hashed_files=?, read_bytes=?, incremental=?, seconds=?, errors_json=?,"

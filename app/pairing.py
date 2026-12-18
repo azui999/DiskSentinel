@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .paths import data_dir
+from .runtime_log import get_logger
 
 # NTFS 大小写不敏感；这些名字无论大小写一律跳过
 DEFAULT_EXCLUDE = {
@@ -591,6 +592,7 @@ def run_compare(
     timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
     from .file_io import IOClient
 
+    get_logger().info("结构比对开始 pair=%s A=%s B=%s", pair.id, pair.path_a, pair.path_b)
     with store.connect() as conn, IOClient(control, lambda info: tell(
         f"{info.get('side', '').upper()} 侧：{info.get('path', '')}"
         + (f"（已 {info['idle']} 秒无进展，可暂停）" if info.get("phase") == "stalled" else "")
@@ -632,4 +634,7 @@ def run_compare(
             ),
         )
         conn.commit()
+    get_logger().info("结构比对结束 pair=%s run=%s counts=%s errors=%s", pair.id, run_id, result.counts, len(result.errors))
+    for message in result.errors:
+        get_logger().warning("结构扫描异常 run=%s %s", run_id, message)
     return result, run_id
